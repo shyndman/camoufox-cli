@@ -18,6 +18,11 @@ from .commands import execute
 from .models import OkResponse, Response, ResponseData
 from .protocol import parse_command, serialize_response
 
+# Firefox's profile-in-use markers. `lock` is a symlink to "<ip>:+<pid>" that
+# never resolves to a real path, and both files are meaningless outside the
+# process that wrote them — a clone must start unlocked, so neither is copied.
+PROFILE_LOCK_FILES: frozenset[str] = frozenset({"lock", ".parentlock"})
+
 
 class DaemonServer:
     def __init__(
@@ -100,7 +105,19 @@ class DaemonServer:
         # ponytail: copies the whole profile dir; if huge caches ever push the
         # copy past the client's socket-wait, exclude cache subdirs. Source is
         # read-only.
-        _ = shutil.copytree(self._clone_from, self._ephemeral_dir, dirs_exist_ok=True)
+        #
+        # symlinks=True copies links as links instead of resolving them: a
+        # profile left behind by an unclean shutdown carries a dangling `lock`
+        # symlink, and following it raised shutil.Error before the daemon ever
+        # bound its socket — every clone of that profile died with the client
+        # seeing only a connection reset.
+        _ = shutil.copytree(
+            self._clone_from,
+            self._ephemeral_dir,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(*PROFILE_LOCK_FILES),
+            dirs_exist_ok=True,
+        )
 
     def _handle_connection(self, conn: socket.socket) -> None:
         data = b""
