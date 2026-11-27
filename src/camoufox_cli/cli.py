@@ -59,7 +59,7 @@ from .models import (
 )
 from .types import Flags, Tab
 
-app = typer.Typer(no_args_is_help=True, add_completion=False)
+app = typer.Typer(no_args_is_help=True)
 
 
 @app.callback()
