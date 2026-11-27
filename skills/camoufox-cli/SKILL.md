@@ -21,20 +21,20 @@ Every browser command **MUST** include `--session <id>`.
 
 ## Workflow
 
-1. Open the URL and take an interactive snapshot.
-2. Read the snapshot to discover element refs (`@e1`, `@e2`), then interact.
-3. After navigation or DOM changes, take a fresh snapshot before using refs again.
-4. Verify the result from page content or a screenshot, then apply the cleanup rule above.
+1. Open the URL.
+2. If there is a cookie consent form, it **MUST** be dismissed first. Click the form's "Accept All" control, or equivalent option.
+3. Next, dismiss every dialog or overlay that offers an accessible Close or Dismiss control. Continue clicking until no dismissible overlay remains.
+4. You are now free to perform whatever your task specifies on the page.
 
 ```bash
-camou --session task-a open https://example.com/form && camou --session task-a snapshot -i
-# Suppose the snapshot identifies Email as @e1 and Submit as @e2:
-camou --session task-a fill @e1 "user@example.com" && camou --session task-a click @e2
+camou --session task-a open https://example.com/form # Returns a snapshot
+# No cookie banner; the snapshot identifies Email as @e1.
+camou --session task-a fill @e1 "user@example.com" # Returns a snapshot
+# Still no banner; the fresh snapshot identifies Submit as @e2.
+camou --session task-a click @e2
 camou --session task-a snapshot -i
 camou --session task-a close
 ```
-
-Chain commands with `&&` when intermediate output needs no inspection. Read snapshot output before choosing refs.
 
 ## Commands and recovery
 
@@ -43,7 +43,7 @@ Use `camou --help` or `camou <command> --help` for command syntax and flags.
 - **Missing ref:** take a fresh `snapshot`. Refs are temporary and belong to the page state captured by that snapshot.
 - **Missing content:** `wait` for a known `@element` or expected URL, then snapshot again. Fixed-duration waits are a last resort.
 - **Large snapshot:** scope it with `snapshot -i -s "<selector>"`.
-- **Off-screen content:** scroll, then snapshot again if new content loads.
+- **Off-screen content:** scroll, and see if new content loads
 - **Visual inspection:** use `screenshot <path>`; launch with `--headed` when a visible browser is needed.
 
 ## Identity
