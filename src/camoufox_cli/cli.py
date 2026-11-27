@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
+import logging
 import os
 import sys
 import time
@@ -60,7 +62,23 @@ from .models import (
 )
 from .types import Flags, Tab
 
+PACKAGE_NAME = "camoufox-cli"
+
+logger = logging.getLogger(__name__)
+
 app = typer.Typer(no_args_is_help=True)
+
+
+def _version_callback(value: bool) -> None:
+    """Print the installed package version and exit when --version is passed."""
+    if not value:
+        return
+
+    version = importlib.metadata.version(PACKAGE_NAME)
+    logger.debug("Resolved CLI version v%s for %s", version, PACKAGE_NAME)
+
+    typer.echo(f"v{version}")
+    raise typer.Exit()
 
 
 @app.callback()
@@ -122,6 +140,15 @@ def global_options(
             ),
         ),
     ] = None,
+    _version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show the version and exit.",
+        ),
+    ] = False,
 ) -> None:
     """Anti-detect browser CLI & Skills for AI agents, powered by Camoufox."""
     if clone_from is not None:

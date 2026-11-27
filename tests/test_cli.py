@@ -1,5 +1,6 @@
 """Tests for the Typer CLI app, output formatting, and transport safety."""
 
+import importlib.metadata
 import json
 import os
 import socket
@@ -502,6 +503,15 @@ class TestCli:
         )
         assert result.exit_code == 1
         assert "command" not in cap
+
+    # --- Version ---
+    def test_version_prints_package_version(self, cap: dict[str, object]):
+        result = runner.invoke(app, ["--version"])
+        assert result.exit_code == 0
+        assert result.output.strip() == f"v{importlib.metadata.version('camoufox-cli')}"
+        assert result.output.strip() == "v0.5.0"
+        assert "command" not in cap
+        assert "flags" not in cap
 
 
 class TestGetSocketPath:
