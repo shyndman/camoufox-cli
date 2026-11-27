@@ -261,8 +261,10 @@ class TestBrowserIntegration:
             {"id": "r2", "action": "snapshot", "params": {"interactive": True}},
         )
         # Find a link ref and click it
+        entry = next(e for e in self.manager.refs._entries.values() if e.role == "link")
         resp = execute(
-            self.manager, {"id": "r3", "action": "click", "params": {"ref": "@e1"}}
+            self.manager,
+            {"id": "r3", "action": "click", "params": {"ref": f"@{entry.ref}"}},
         )
         assert resp.success is True
 
@@ -850,3 +852,194 @@ class TestFixtureIntegration:
         resp = execute(self.manager, {"id": "r1", "action": "forward", "params": {}})
         assert resp.success is False
         assert "no next" in resp.error.lower()
+
+    @pytest.mark.integration
+    def test_click_waits_for_delayed_banner_dismissal(self):
+        html = (
+            "data:text/html,"
+            "<div id='banner'>"
+            "<button type='button' onclick=\""
+            "document.getElementById('banner').dataset.closing='1';"
+            "setTimeout(() => document.getElementById('banner').remove(), 400)"
+            '">Accept All</button>'
+            "</div>"
+            "<main><h1>Article</h1></main>"
+        )
+        open_resp = execute(
+            self.manager,
+            {"id": "r1", "action": "open", "params": {"url": html, "headless": True}},
+        )
+        assert isinstance(open_resp, OkResponse)
+        assert open_resp.data is not None
+        assert open_resp.data.snapshot is not None
+        assert "Accept All" in open_resp.data.snapshot
+
+        btn = next(
+            e
+            for e in self.manager.refs._entries.values()
+            if e.role == "button" and e.name == "Accept All"
+        )
+        click_resp = execute(
+            self.manager,
+            {"id": "r2", "action": "click", "params": {"ref": f"@{btn.ref}"}},
+        )
+        assert isinstance(click_resp, OkResponse)
+        assert click_resp.data is not None
+        assert click_resp.data.snapshot is None
+        assert click_resp.data.snapshot_diff is not None
+        assert "Accept All" in click_resp.data.snapshot_diff
+        assert click_resp.data.snapshot_path is not None
+        with open(click_resp.data.snapshot_path, encoding="utf-8") as f:
+            full_after = f.read()
+        assert "Accept All" not in full_after
+        assert "Article" in full_after
+
+    @pytest.mark.integration
+    def test_click_navigation_returns_full_snapshot(self):
+        import http.server
+        import threading
+        from typing import override
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = (
+                    b"<h1>Page 2</h1><button>Done</button>"
+                    if self.path == "/p2"
+                    else b'<a href="/p2">Go Page 2</a><p>Start</p>'
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                _ = self.wfile.write(body)
+
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            _ = execute(
+                self.manager,
+                {
+                    "id": "r1",
+                    "action": "open",
+                    "params": {
+                        "url": f"http://127.0.0.1:{port}/p1",
+                        "headless": True,
+                    },
+                },
+            )
+            link = next(
+                e for e in self.manager.refs._entries.values() if e.role == "link"
+            )
+            click_resp = execute(
+                self.manager,
+                {"id": "r2", "action": "click", "params": {"ref": f"@{link.ref}"}},
+            )
+            assert isinstance(click_resp, OkResponse)
+            assert click_resp.data is not None
+            assert click_resp.data.snapshot is not None
+            assert click_resp.data.snapshot_diff is None
+            assert "Page 2" in click_resp.data.snapshot
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    @pytest.mark.integration
+    def test_noop_click_returns_unchanged_with_path(self):
+        html = "data:text/html,<button type='button'>Noop</button>"
+        _ = execute(
+            self.manager,
+            {"id": "r1", "action": "open", "params": {"url": html, "headless": True}},
+        )
+        btn = next(e for e in self.manager.refs._entries.values() if e.role == "button")
+        # First click moves focus ([active]) onto the button;
+        # second click is a true no-op.
+        first_click = execute(
+            self.manager,
+            {"id": "r2", "action": "click", "params": {"ref": f"@{btn.ref}"}},
+        )
+        assert isinstance(first_click, OkResponse)
+        assert first_click.data is not None
+        baseline_path = first_click.data.snapshot_path
+        assert baseline_path is not None
+
+        second_click = execute(
+            self.manager,
+            {"id": "r3", "action": "click", "params": {"ref": f"@{btn.ref}"}},
+        )
+        assert isinstance(second_click, OkResponse)
+        assert second_click.data is not None
+        assert second_click.data.snapshot is None
+        assert second_click.data.snapshot_diff is None
+        assert second_click.data.snapshot_unchanged is True
+        assert second_click.data.snapshot_path == baseline_path
+        assert os.path.exists(baseline_path)
+
+    @pytest.mark.integration
+    def test_type_returns_diff_quickly(self):
+        import time
+
+        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+        entry = next(
+            e for e in self.manager.refs._entries.values() if e.role == "textbox"
+        )
+        t0 = time.monotonic()
+        resp = execute(
+            self.manager,
+            {
+                "id": "r2",
+                "action": "type",
+                "params": {"ref": f"@{entry.ref}", "text": "Bob", "humanize": False},
+            },
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0
+        assert isinstance(resp, OkResponse)
+        assert resp.data is not None
+        assert resp.data.snapshot_diff is not None
+        assert "Bob" in resp.data.snapshot_diff
+
+    @pytest.mark.integration
+    def test_eval_does_not_return_snapshot(self):
+        resp = execute(
+            self.manager,
+            {"id": "r1", "action": "eval", "params": {"expression": "1 + 1"}},
+        )
+        assert isinstance(resp, OkResponse)
+        assert resp.data is not None
+        assert resp.data.result == 2
+        assert resp.data.snapshot is None
+        assert resp.data.snapshot_diff is None
+        assert resp.data.snapshot_unchanged is None
+        assert resp.data.snapshot_path is None
+
+    @pytest.mark.integration
+    def test_explicit_snapshot_always_returns_full(self):
+        first = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+        second = execute(self.manager, {"id": "r2", "action": "snapshot", "params": {}})
+        assert isinstance(first, OkResponse) and isinstance(second, OkResponse)
+        assert second.data is not None
+        assert second.data.snapshot is not None
+        assert second.data.snapshot_unchanged is None
+        assert second.data.snapshot_diff is None
+
+    @pytest.mark.integration
+    def test_close_cleans_up_snapshot_temp_dir(self):
+        snap_resp = execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
+        assert isinstance(snap_resp, OkResponse)
+        assert snap_resp.data is not None
+        snap_path = snap_resp.data.snapshot_path
+        assert snap_path is not None
+        assert os.path.exists(snap_path)
+
+        close_resp = execute(
+            self.manager, {"id": "r2", "action": "close", "params": {}}
+        )
+        assert close_resp.success is True
+        assert not os.path.exists(snap_path)

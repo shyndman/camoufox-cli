@@ -1,9 +1,12 @@
 """Entry point: python -m camoufox_cli"""
 
 import argparse
+import logging
 import sys
 
 from .server import DaemonServer
+
+logger = logging.getLogger(__name__)
 
 
 class _Args(argparse.Namespace):
@@ -57,6 +60,12 @@ def main():
     )
     args = parser.parse_args(namespace=_Args())
 
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[camoufox-cli] %(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+
     headless = not args.headed
 
     server = DaemonServer(
@@ -70,10 +79,7 @@ def main():
         clone_from=args.clone_from,
     )
 
-    print(
-        f"[camoufox-cli] Starting daemon session={args.session} headless={headless}",
-        file=sys.stderr,
-    )
+    logger.info("Starting daemon session=%s headless=%s", args.session, headless)
     server.start()
 
 

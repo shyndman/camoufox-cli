@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import signal
@@ -17,6 +18,8 @@ from .browser import BrowserManager
 from .commands import execute
 from .models import OkResponse, Response, ResponseData
 from .protocol import parse_command, serialize_response
+
+logger = logging.getLogger(__name__)
 
 # Firefox's profile-in-use markers. `lock` is a symlink to "<ip>:+<pid>" that
 # never resolves to a real path, and both files are meaningless outside the
@@ -50,6 +53,7 @@ class DaemonServer:
             proxy=proxy,
             geoip=geoip,
             locale=locale,
+            session=session,
         )
         self._server_socket: socket.socket | None = None
         self._last_activity: float = time.time()
@@ -77,6 +81,7 @@ class DaemonServer:
             self._server_socket.listen(5)
             self._server_socket.settimeout(1.0)  # allow periodic checks
             self._clone_profile()
+            logger.info("Daemon listening on %s", self.socket_path)
 
             while self._running:
                 try:
@@ -90,7 +95,7 @@ class DaemonServer:
                 try:
                     self._handle_connection(conn)
                 except Exception as e:
-                    print(f"[camoufox-cli] Connection error: {e}", file=sys.stderr)
+                    logger.warning("Connection error: %s", e)
                 finally:
                     conn.close()
         finally:

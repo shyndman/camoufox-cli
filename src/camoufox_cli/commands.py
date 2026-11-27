@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import io
 import json
-from typing import cast, get_args
+import logging
+from typing import cast
 
 from humantyping import HumanTyper
-from playwright._impl._api_structures import AriaRole, SetCookieParam
-from playwright.sync_api import Locator
+from playwright._impl._api_structures import SetCookieParam
+from playwright.sync_api import Locator, Page
 from pydantic import JsonValue, ValidationError
 
 from .browser import BrowserManager
@@ -27,6 +28,7 @@ from .models import (
     FillCommand,
     ForwardCommand,
     HoverCommand,
+    OkResponse,
     OpenCommand,
     OpenParams,
     PathParams,
@@ -37,6 +39,7 @@ from .models import (
     RefTextParams,
     ReloadCommand,
     Response,
+    ResponseData,
     ScreenshotCommand,
     ScreenshotParams,
     ScrollCommand,
@@ -58,7 +61,11 @@ from .models import (
     WaitParams,
     command_adapter,
 )
+from .observer import PageObserver
 from .protocol import error_response, ok_response
+from .snapshots import PageSnapshotState, SnapshotOutcome
+
+logger = logging.getLogger(__name__)
 
 # Actions the daemon can execute. ``install`` / ``sessions`` are valid commands
 # but handled CLI-side; if they reach the daemon they're treated as unknown.
@@ -92,6 +99,26 @@ _DAEMON_ACTIONS = frozenset(
     }
 )
 
+# Mutating interaction and navigation commands wrapped in settle + snapshot.
+_OBSERVED_ACTIONS = frozenset(
+    {
+        "open",
+        "back",
+        "forward",
+        "reload",
+        "switch",
+        "close-tab",
+        "click",
+        "fill",
+        "type",
+        "select",
+        "check",
+        "hover",
+        "press",
+        "scroll",
+    }
+)
+
 
 def execute(
     manager: BrowserManager, raw: dict[str, object], headless: bool | None = None
@@ -117,9 +144,100 @@ def execute(
         command.params.headless = headless
 
     try:
+        if command.action in _OBSERVED_ACTIONS:
+            return _execute_observed(manager, command)
         return _dispatch(manager, command)
     except Exception as e:
+        logger.exception("Command %s (%s) failed", command.action, command.id)
         return error_response(command.id, str(e))
+
+
+def _execute_observed(manager: BrowserManager, command: Command) -> Response:
+    """Run an action with post-action settling and snapshot diffing/capture."""
+    logger.info("Executing observed command %s (%s)", command.action, command.id)
+    page_before: Page | None = manager.get_page() if manager.is_running else None
+    before_state: PageSnapshotState | None = (
+        manager.snapshots.get_state(page_before) if page_before is not None else None
+    )
+
+    observer: PageObserver | None = None
+    armed_page: Page | None = None
+    if page_before is not None:
+        observer = PageObserver(manager.settle_config)
+        observer.arm(page_before)
+        armed_page = page_before
+
+    try:
+        response = _dispatch(manager, command)
+        if not isinstance(response, OkResponse) or not manager.is_running:
+            return response
+
+        page_after = manager.get_page()
+        url_after_dispatch = page_after.url
+
+        if observer is None or page_after is not page_before:
+            if observer is not None and armed_page is not None:
+                observer.disarm(armed_page)
+            observer = PageObserver(manager.settle_config)
+            observer.arm(page_after)
+            armed_page = page_after
+            baseline: PageSnapshotState | None = None
+        else:
+            baseline = before_state
+
+        _ = observer.wait_until_settled(page_after)
+        _sync_post_settle_metadata(
+            manager,
+            command,
+            response,
+            page_after=page_after,
+            same_page=page_after is page_before,
+            url_after_dispatch=url_after_dispatch,
+        )
+        outcome = manager.snapshots.capture_after_action(
+            page_after, manager.refs, baseline
+        )
+        _attach_snapshot_outcome(response, outcome)
+        return response
+    finally:
+        if observer is not None and armed_page is not None:
+            observer.disarm(armed_page)
+
+
+def _sync_post_settle_metadata(
+    manager: BrowserManager,
+    command: Command,
+    response: OkResponse,
+    *,
+    page_after: Page,
+    same_page: bool,
+    url_after_dispatch: str,
+) -> None:
+    if (
+        isinstance(command, ClickCommand)
+        and same_page
+        and page_after.url != url_after_dispatch
+    ):
+        manager.push_history(page_after.url)
+
+    if isinstance(command, (OpenCommand, BackCommand, ForwardCommand)):
+        if response.data is None:
+            response.data = ResponseData()
+        response.data.url = page_after.url
+        response.data.title = page_after.title()
+
+
+def _attach_snapshot_outcome(response: OkResponse, outcome: SnapshotOutcome) -> None:
+    if response.data is None:
+        response.data = ResponseData()
+
+    response.data.snapshot_path = outcome.file_path
+    if outcome.kind == "full":
+        response.data.snapshot = outcome.content
+    elif outcome.kind == "diff":
+        response.data.snapshot_diff = outcome.content
+    else:
+        response.data.snapshot_unchanged = True
 
 
 def _format_validation_error(e: ValidationError) -> str:
@@ -189,38 +307,16 @@ def _dispatch(manager: BrowserManager, command: Command) -> Response:
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Valid ARIA roles Playwright's get_by_role accepts, taken from its own
-# AriaRole Literal so we stay in lockstep with the installed Playwright.
-_ARIA_ROLES: frozenset[str] = frozenset(get_args(AriaRole))
-
-
-def _validate_role(role: str) -> AriaRole:
-    """Narrow a snapshot-derived role string to Playwright's AriaRole.
-
-    Refs carry roles parsed out of an aria snapshot (plain ``str``), but
-    ``get_by_role`` only accepts a fixed Literal. Validate here so an
-    unexpected role fails loudly instead of silently mismatching.
-    """
-    if role not in _ARIA_ROLES:
-        raise ValueError(f"Unknown ARIA role: {role!r}")
-    return cast(AriaRole, role)
-
 
 def _resolve_ref(manager: BrowserManager, ref_str: str) -> Locator:
-    """Resolve a ref string to a locator, or raise."""
+    """Resolve a ref string to an ``aria-ref=`` locator, or raise."""
     entry = manager.refs.resolve(ref_str)
     if entry is None:
         raise ValueError(
             f"Ref @{ref_str.lstrip('@')} not found. "
             + "Run 'camoufox-cli snapshot' to refresh refs."
         )
-    page = manager.get_page()
-    role = _validate_role(entry.role)
-    if entry.name:
-        locator = page.get_by_role(role, name=entry.name, exact=True)
-    else:
-        locator = page.get_by_role(role)
-    return locator.nth(entry.nth)
+    return manager.get_page().locator(f"aria-ref={entry.ref}")
 
 
 # ---------------------------------------------------------------------------
@@ -297,12 +393,16 @@ def _cmd_snapshot(
     manager: BrowserManager, cmd_id: str, params: SnapshotParams
 ) -> Response:
     page = manager.get_page()
-    target = page.locator(params.selector) if params.selector else page.locator("body")
-    aria_text = target.aria_snapshot()
-    annotated = manager.refs.build_from_snapshot(
-        aria_text, interactive_only=params.interactive
+    outcome = manager.snapshots.capture_explicit(
+        page,
+        manager.refs,
+        selector=params.selector,
+        interactive=params.interactive,
     )
-    return ok_response(cmd_id, {"snapshot": annotated})
+    return ok_response(
+        cmd_id,
+        ResponseData(snapshot=outcome.content, snapshot_path=outcome.file_path),
+    )
 
 
 # ---------------------------------------------------------------------------

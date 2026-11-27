@@ -37,6 +37,7 @@ from .models import (
     RefTextParams,
     ReloadCommand,
     Response,
+    ResponseData,
     ScreenshotCommand,
     ScreenshotParams,
     ScrollCommand,
@@ -622,16 +623,28 @@ def print_response(response: Response, json_mode: bool) -> None:
     if response.data is None:
         return
 
-    tabs = response.data.tabs
+    resp_data = response.data
+    tabs = resp_data.tabs
 
-    data = response.data.model_dump(exclude_none=True)
+    data = resp_data.model_dump(exclude_none=True)
     if not data:
         return
 
+    has_snapshot = (
+        resp_data.snapshot is not None
+        or resp_data.snapshot_diff is not None
+        or bool(resp_data.snapshot_unchanged)
+    )
+
+    if resp_data.url is not None:
+        if resp_data.title is not None:
+            print(resp_data.title)
+        print(resp_data.url)
+
     # `data` is model_dump() of an extra="allow" ResponseData, so its values are
     # Any by design (free-form/extra keys); the reportAny here is expected.
-    if "snapshot" in data:
-        print(data["snapshot"])  # pyright: ignore[reportAny]
+    if has_snapshot:
+        _print_snapshot(resp_data)
     elif "text" in data:
         print(data["text"])  # pyright: ignore[reportAny]
     elif "result" in data:
@@ -645,17 +658,30 @@ def print_response(response: Response, json_mode: bool) -> None:
         )
     elif data.get("closed"):
         pass  # silent
-    elif "url" in data:
-        if "title" in data:
-            print(data["title"])  # pyright: ignore[reportAny]
-        print(data["url"])  # pyright: ignore[reportAny]
-    elif "title" in data:
-        print(data["title"])  # pyright: ignore[reportAny]
-    elif tabs is None:
+    elif resp_data.title is not None:
+        print(resp_data.title)
+    elif resp_data.url is None and tabs is None:
         print(json.dumps(data, indent=2, ensure_ascii=False))
 
     if tabs is not None:
         print(_format_tabs(tabs))
+
+
+def _print_snapshot(resp_data: ResponseData) -> None:
+    text = (
+        resp_data.snapshot
+        if resp_data.snapshot is not None
+        else resp_data.snapshot_diff
+    )
+    if text is not None:
+        print(text)
+        if resp_data.snapshot_path is not None:
+            print(f"[snapshot: {resp_data.snapshot_path}]")
+    elif resp_data.snapshot_unchanged:
+        if resp_data.snapshot_path is not None:
+            print(f"(no change) [snapshot: {resp_data.snapshot_path}]")
+        else:
+            print("(no change)")
 
 
 def _format_tabs(tabs: list[Tab]) -> str:

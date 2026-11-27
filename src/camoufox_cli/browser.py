@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 
 from camoufox.sync_api import Camoufox
 from playwright.sync_api import BrowserContext, Page
 
 from .identity import load_or_create, to_launch_kwargs
+from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .proxy import parse_proxy_settings
 from .refs import RefRegistry
+from .snapshots import SnapshotStore
 from .types import ProxySettings, Tab
+
+logger = logging.getLogger(__name__)
 
 _MAX_HISTORY = 200
 
@@ -35,11 +40,15 @@ class BrowserManager:
         proxy: str | None = None,
         geoip: bool = True,
         locale: str | None = None,
+        session: str | None = None,
+        settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
     ):
         self._camoufox: Camoufox | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self.refs: RefRegistry = RefRegistry()
+        self.snapshots: SnapshotStore = SnapshotStore(session=session)
+        self.settle_config: SettleConfig = settle_config
         self._headless: bool = True
         self._persistent: str | None = persistent
         self._proxy: str | None = proxy
@@ -97,6 +106,12 @@ class BrowserManager:
             # Normal mode: result is Browser, new_page() creates default context + page
             self._page = result.new_page()
             self._context = self._page.context
+
+        logger.info(
+            "Browser launched (headless=%s, persistent=%s)",
+            headless,
+            bool(self._persistent),
+        )
 
     def get_page(self) -> Page:
         if self._page is None:
@@ -189,6 +204,9 @@ class BrowserManager:
             self._page = None
             self._history.clear()
             self._history_index = -1
+            logger.info("Browser closed")
+        self.refs.clear()
+        self.snapshots.cleanup()
 
     @property
     def is_running(self) -> bool:

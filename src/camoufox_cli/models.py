@@ -347,6 +347,9 @@ class ResponseData(BaseModel):
     url: str | None = None
     title: str | None = None
     snapshot: str | None = None
+    snapshot_diff: str | None = None
+    snapshot_unchanged: bool | None = None
+    snapshot_path: str | None = None
     text: str | None = None
     result: JsonValue = None
     path: str | None = None

@@ -1,17 +1,22 @@
-"""Ref registry: maps @e1, @e2 to aria role+name for Playwright locators."""
+"""Ref registry: indexes Playwright AI snapshot refs (@e1, @e2) for lookup."""
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
+logger = logging.getLogger(__name__)
 
-@dataclass
+
+@dataclass(frozen=True)
 class RefEntry:
+    """Metadata for a single ref extracted from an ``aria_snapshot(mode="ai")``."""
+
     ref: str  # e.g. "e1"
     role: str  # e.g. "link"
     name: str  # e.g. "About"
-    nth: int = 0  # index for duplicates
+    nth: int = 0  # index among duplicate role+name entries
 
 
 # Roles considered "interactive" for snapshot -i
@@ -36,64 +41,67 @@ INTERACTIVE_ROLES = frozenset(
     }
 )
 
-# Pattern to match aria snapshot lines like:  - link "About"
-#   handles nested indentation and optional attributes
-_ARIA_LINE_RE = re.compile(
-    r"^(\s*-\s+)"  # leading indent + dash
-    + r"(\w+)"  # role
-    + r'(?:\s+"([^"]*)")?'  # optional quoted name
+# Matches Playwright mode="ai" lines like:
+#   - link "About" [ref=e3] [cursor=pointer]:
+#   - heading "Test Page" [level=1] [ref=e2]
+#   - generic [active] [ref=e1]:
+_AI_ARIA_LINE_RE = re.compile(
+    r"^\s*-\s+"
+    + r"(?P<role>\w+)"
+    + r'(?:\s+"(?P<name>(?:[^"\\]|\\.)*)")?'
+    + r"(?:\s+\[[^\]]+\])*?\s+\[ref=(?P<ref>e\d+)\]"
 )
 
 
+def filter_interactive_snapshot(ai_aria_text: str) -> str:
+    """Filter an ``aria_snapshot(mode="ai")`` string to interactive role lines."""
+    filtered: list[str] = []
+
+    for line in ai_aria_text.splitlines():
+        match = _AI_ARIA_LINE_RE.match(line)
+        if match and match.group("role") in INTERACTIVE_ROLES:
+            filtered.append(line)
+
+    return "\n".join(filtered)
+
+
 class RefRegistry:
+    """Tracks ref IDs parsed from the latest Playwright AI snapshot."""
+
     def __init__(self) -> None:
-        self._entries: dict[str, RefEntry] = {}  # ref_str -> RefEntry
-        self._counter: int = 0
+        self._entries: dict[str, RefEntry] = {}
 
-    def build_from_snapshot(
-        self, aria_text: str, interactive_only: bool = False
-    ) -> str:
-        """Parse aria snapshot text, assign refs, return annotated text."""
+    def load_from_ai_snapshot(self, ai_aria_text: str) -> frozenset[str]:
+        """Parse ``[ref=eN]`` entries from ``aria_snapshot(mode="ai")`` output."""
         self._entries.clear()
-        self._counter = 0
-
-        # Track role+name occurrences for nth disambiguation
         seen: dict[tuple[str, str], int] = {}
-        lines = aria_text.split("\n")
-        result_lines: list[str] = []
 
-        for line in lines:
-            m = _ARIA_LINE_RE.match(line)
-            if not m:
-                if not interactive_only:
-                    result_lines.append(line)
+        for line in ai_aria_text.splitlines():
+            match = _AI_ARIA_LINE_RE.match(line)
+            if not match:
                 continue
 
-            role = m.group(2)
-            name = m.group(3) or ""
-
-            if interactive_only and role not in INTERACTIVE_ROLES:
-                continue
+            role = match.group("role")
+            name = match.group("name") or ""
+            ref = match.group("ref")
 
             key = (role, name)
             nth = seen.get(key, 0)
             seen[key] = nth + 1
 
-            self._counter += 1
-            ref = f"e{self._counter}"
-            entry = RefEntry(ref=ref, role=role, name=name, nth=nth)
-            self._entries[ref] = entry
+            self._entries[ref] = RefEntry(ref=ref, role=role, name=name, nth=nth)
 
-            # Append [ref=eN] to the line
-            annotated = f"{line.rstrip()} [ref={ref}]"
-            result_lines.append(annotated)
-
-        return "\n".join(result_lines)
+        logger.debug("Indexed %d refs from AI snapshot", len(self._entries))
+        return frozenset(self._entries.keys())
 
     def resolve(self, ref_str: str) -> RefEntry | None:
         """Resolve a ref string like 'e1' or '@e1' to a RefEntry."""
         ref = ref_str.lstrip("@")
         return self._entries.get(ref)
+
+    def clear(self) -> None:
+        """Remove all stored ref entries."""
+        self._entries.clear()
 
     def __len__(self) -> int:
         return len(self._entries)

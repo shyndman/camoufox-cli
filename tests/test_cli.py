@@ -595,6 +595,72 @@ class TestPrintResponseTabs:
         assert lines[1].startswith("* 0")
 
 
+class TestPrintResponseSnapshot:
+    def test_full_snapshot_prints_tree_and_path(
+        self, capsys: pytest.CaptureFixture[str]
+    ):
+        resp = OkResponse(
+            id="r1",
+            data=ResponseData(
+                snapshot='- heading "Hi" [ref=e1]',
+                snapshot_path="/tmp/snap-0001.yml",
+            ),
+        )
+        print_response(resp, json_mode=False)
+        out = capsys.readouterr().out.splitlines()
+        assert out == ['- heading "Hi" [ref=e1]', "[snapshot: /tmp/snap-0001.yml]"]
+
+    def test_snapshot_diff_prints_diff_and_path(
+        self, capsys: pytest.CaptureFixture[str]
+    ):
+        resp = OkResponse(
+            id="r1",
+            data=ResponseData(
+                snapshot_diff='@@ -1,2 +1,1 @@\n-- button "Banner" [ref=e2]',
+                snapshot_path="/tmp/snap-0002.yml",
+            ),
+        )
+        print_response(resp, json_mode=False)
+        out = capsys.readouterr().out
+        assert '-- button "Banner" [ref=e2]' in out
+        assert "[snapshot: /tmp/snap-0002.yml]" in out
+
+    def test_snapshot_unchanged_prints_marker_and_path(
+        self, capsys: pytest.CaptureFixture[str]
+    ):
+        resp = OkResponse(
+            id="r1",
+            data=ResponseData(
+                snapshot_unchanged=True,
+                snapshot_path="/tmp/snap-0001.yml",
+            ),
+        )
+        print_response(resp, json_mode=False)
+        out = capsys.readouterr().out.strip()
+        assert out == "(no change) [snapshot: /tmp/snap-0001.yml]"
+
+    def test_open_response_prints_title_url_snapshot_and_path(
+        self, capsys: pytest.CaptureFixture[str]
+    ):
+        resp = OkResponse(
+            id="r1",
+            data=ResponseData(
+                title="Example",
+                url="https://example.com",
+                snapshot='- heading "Example" [ref=e1]',
+                snapshot_path="/tmp/snap-0001.yml",
+            ),
+        )
+        print_response(resp, json_mode=False)
+        out = capsys.readouterr().out.splitlines()
+        assert out == [
+            "Example",
+            "https://example.com",
+            '- heading "Example" [ref=e1]',
+            "[snapshot: /tmp/snap-0001.yml]",
+        ]
+
+
 class TestSendCommandRetrySafety:
     """Regression for issue #3: a reply failure after the command is delivered
     must surface as ResponseError so the caller never re-runs the action."""
