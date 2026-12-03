@@ -23,7 +23,10 @@ Every browser command **MUST** include `--session <id>`.
 
 1. Open the URL.
 2. If there is a cookie consent form, it **MUST** be dismissed first. Click the form's "Accept All" control, or equivalent option.
-3. Next, dismiss every dialog or overlay that offers an accessible Close or Dismiss control. Continue clicking until no dismissible overlay remains.
+3. If there is dialog with a close or dismiss control present:
+   1. If your task requires that you interact with the dialog, do so.
+   2. Close the dialog by clicking the dismiss or close control.
+   3. Goto step 3
 4. You are now free to perform whatever your task specifies on the page.
 
 ```bash
@@ -38,13 +41,15 @@ camou --session task-a close
 
 ## Commands and recovery
 
+When `camou` runs a command, it watches the browser for navigations and DOM mutations, giving it ample time to settle into a new page state, if any. At this point, a snapshot is automatically returned from the command, so you should rarely need to use the `snapshot` command manually.
+
 Use `camou --help` or `camou <command> --help` for command syntax and flags.
 
-- **Missing ref:** take a fresh `snapshot`. Refs are temporary and belong to the page state captured by that snapshot.
-- **Missing content:** `wait` for a known `@element` or expected URL, then snapshot again. Fixed-duration waits are a last resort.
 - **Large snapshot:** scope it with `snapshot -i -s "<selector>"`.
 - **Off-screen content:** scroll, and see if new content loads
 - **Visual inspection:** use `screenshot <path>`; launch with `--headed` when a visible browser is needed.
+- **Missing ref:** in this unlikely case (because refs are persistent, attached to the DOM element) take a fresh `snapshot`
+- **Missing content:** `wait` for a known `@element` or expected URL, then snapshot again. Keep in mind, the CLI will allow a DOM to settle before returning control to you, and provides an up-to-date snapshot. Fixed-duration waits are a last resort.
 
 ## Identity
 
