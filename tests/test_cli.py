@@ -509,7 +509,6 @@ class TestCli:
         result = runner.invoke(app, ["--version"])
         assert result.exit_code == 0
         assert result.output.strip() == f"v{importlib.metadata.version('camoufox-cli')}"
-        assert result.output.strip() == "v0.5.0"
         assert "command" not in cap
         assert "flags" not in cap
 
