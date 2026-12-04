@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 
-from camoufox.sync_api import Camoufox
-from playwright.sync_api import BrowserContext, Page
+from camoufox.async_api import AsyncCamoufox
+from playwright.async_api import BrowserContext, Page
 
 from .identity import load_or_create, to_launch_kwargs
 from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
@@ -43,7 +42,7 @@ class BrowserManager:
         session: str | None = None,
         settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
     ):
-        self._camoufox: Camoufox | None = None
+        self._camoufox: AsyncCamoufox | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self.refs: RefRegistry = RefRegistry()
@@ -59,7 +58,7 @@ class BrowserManager:
         self._history: list[str] = []
         self._history_index: int = -1
 
-    def launch(self, headless: bool = True) -> None:
+    async def launch(self, headless: bool = True) -> None:
         if self._camoufox is not None:
             return
         self._headless = headless
@@ -94,17 +93,18 @@ class BrowserManager:
             if locales:
                 kwargs["locale"] = locales if len(locales) > 1 else locales[0]
 
-        self._camoufox = Camoufox(**kwargs)
-        result = self._camoufox.__enter__()
+        camoufox = AsyncCamoufox(**kwargs)
+        result = await camoufox.__aenter__()
+        self._camoufox = camoufox
 
         if isinstance(result, BrowserContext):
             # persistent_context returns BrowserContext directly
             self._context = result
             pages = self._context.pages
-            self._page = pages[0] if pages else self._context.new_page()
+            self._page = pages[0] if pages else await self._context.new_page()
         else:
             # Normal mode: result is Browser, new_page() creates default context + page
-            self._page = result.new_page()
+            self._page = await result.new_page()
             self._context = self._page.context
 
         logger.info(
@@ -123,7 +123,7 @@ class BrowserManager:
             raise RuntimeError("Browser not launched. Send 'open' command first.")
         return self._context
 
-    def get_tabs(self) -> list[Tab]:
+    async def get_tabs(self) -> list[Tab]:
         ctx = self.get_context()
         tabs: list[Tab] = []
         for i, p in enumerate(ctx.pages):
@@ -131,41 +131,52 @@ class BrowserManager:
                 {
                     "index": i,
                     "url": p.url,
-                    "title": p.title(),
+                    "title": await p.title(),
                     "active": p is self._page,
                 }
             )
         return tabs
 
-    def switch_to_tab(self, index: int) -> Page:
+    async def switch_to_tab(self, index: int) -> Page:
         ctx = self.get_context()
         pages = ctx.pages
         if index < 0 or index >= len(pages):
             raise IndexError(f"Tab index {index} out of range (0-{len(pages) - 1})")
+
         self._page = pages[index]
-        self._page.bring_to_front()
+        await self._page.bring_to_front()
+
+        logger.info("Switched to tab %d (%s)", index, self._page.url)
         return self._page
 
-    def close_current_tab(self) -> None:
+    async def close_current_tab(self) -> None:
         ctx = self.get_context()
         pages = ctx.pages
         if len(pages) <= 1:
             raise RuntimeError(
                 "Cannot close the last tab. Use 'close' to shut down the browser."
             )
+
         current = self._page
         if current in pages:
             # Switch to a neighbor, then close the active tab.
             idx = pages.index(current)
             new_idx = idx - 1 if idx > 0 else 1
             self._page = pages[new_idx]
-            self._page.bring_to_front()
-            current.close()
+
+            await self._page.bring_to_front()
+            await current.close()
+
+            logger.info("Closed tab %d; active tab is now %s", idx, self._page.url)
         else:
             # Active tab was closed externally (e.g. a popup called
             # window.close()); it is already gone, so just promote a survivor.
             self._page = pages[-1]
-            self._page.bring_to_front()
+            await self._page.bring_to_front()
+
+            logger.info(
+                "Promoted surviving tab %s after external close", self._page.url
+            )
 
     def push_history(self, url: str) -> None:
         """Record a URL in our navigation history."""
@@ -177,28 +188,36 @@ class BrowserManager:
             self._history = self._history[-_MAX_HISTORY:]
         self._history_index = len(self._history) - 1
 
-    def go_back(self) -> str | None:
+    async def go_back(self) -> str | None:
         """Go back in history. Returns the URL or None if at start."""
         if self._history_index <= 0:
             return None
+
         self._history_index -= 1
         url = self._history[self._history_index]
-        _ = self.get_page().goto(url, wait_until="domcontentloaded")
+        _ = await self.get_page().goto(url, wait_until="domcontentloaded")
+
+        logger.info("Navigated back to %s", url)
         return url
 
-    def go_forward(self) -> str | None:
+    async def go_forward(self) -> str | None:
         """Go forward in history. Returns the URL or None if at end."""
         if self._history_index >= len(self._history) - 1:
             return None
+
         self._history_index += 1
         url = self._history[self._history_index]
-        _ = self.get_page().goto(url, wait_until="domcontentloaded")
+        _ = await self.get_page().goto(url, wait_until="domcontentloaded")
+
+        logger.info("Navigated forward to %s", url)
         return url
 
-    def close(self) -> None:
+    async def close(self) -> None:
         if self._camoufox is not None:
-            with contextlib.suppress(Exception):
-                _ = self._camoufox.__exit__(None, None, None)
+            try:
+                _ = await self._camoufox.__aexit__(None, None, None)
+            except Exception:
+                logger.warning("Error closing browser", exc_info=True)
             self._camoufox = None
             self._context = None
             self._page = None

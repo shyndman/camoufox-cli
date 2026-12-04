@@ -7,8 +7,8 @@ from collections.abc import Callable
 from typing import cast
 
 import pytest
-from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Frame, Page, Request
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Frame, Page, Request
 
 from camoufox_cli.observer import (
     MUTATION_STATE_SYMBOL_KEY,
@@ -81,10 +81,10 @@ class _FakePage:
         for fn in list(self.listeners.get(event, [])):
             fn(*args)
 
-    def wait_for_timeout(self, timeout: float) -> None:
+    async def wait_for_timeout(self, timeout: float) -> None:
         self.clock.advance(timeout)
 
-    def wait_for_load_state(
+    async def wait_for_load_state(
         self, state: str = "load", *, timeout: float | None = None
     ) -> None:
         del timeout
@@ -94,7 +94,7 @@ class _FakePage:
         self.mutation_count += 1
         self.last_mutation_at_ms = self.clock.now * 1000.0
 
-    def evaluate(self, js: str, arg: object = None) -> object:
+    async def evaluate(self, js: str, arg: object = None) -> object:
         if self.evaluate_error is not None:
             raise self.evaluate_error
         if arg != MUTATION_STATE_SYMBOL_KEY:
@@ -129,7 +129,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _VirtualClock:
 
 
 class TestPageObserver:
-    def test_fast_path_returns_after_detection_window(
+    async def test_fast_path_returns_after_detection_window(
         self, clock: _VirtualClock
     ) -> None:
         page = _FakePage(clock)
@@ -138,34 +138,36 @@ class TestPageObserver:
                 detection_ms=250, quiet_ms=1000, max_wait_ms=10_000, poll_ms=50
             )
         )
-        observer.arm(_as_page(page))
+        await observer.arm(_as_page(page))
 
-        result = observer.wait_until_settled(_as_page(page))
-        observer.disarm(_as_page(page))
+        result = await observer.wait_until_settled(_as_page(page))
+        await observer.disarm(_as_page(page))
 
         assert result.had_activity is False
         assert result.hit_cap is False
         assert result.elapsed_ms == 250
 
-    def test_dom_mutation_waits_full_quiet_window(self, clock: _VirtualClock) -> None:
+    async def test_dom_mutation_waits_full_quiet_window(
+        self, clock: _VirtualClock
+    ) -> None:
         page = _FakePage(clock)
         observer = PageObserver(
             SettleConfig(
                 detection_ms=250, quiet_ms=1000, max_wait_ms=10_000, poll_ms=50
             )
         )
-        observer.arm(_as_page(page))
+        await observer.arm(_as_page(page))
 
         clock.schedule(100, page.trigger_mutation)
-        result = observer.wait_until_settled(_as_page(page))
-        observer.disarm(_as_page(page))
+        result = await observer.wait_until_settled(_as_page(page))
+        await observer.disarm(_as_page(page))
 
         assert result.had_activity is True
         assert result.mutation_count == 1
         assert result.hit_cap is False
         assert 1100 <= result.elapsed_ms <= 1200
 
-    def test_network_request_waits_for_completion_plus_quiet_window(
+    async def test_network_request_waits_for_completion_plus_quiet_window(
         self, clock: _VirtualClock
     ) -> None:
         page = _FakePage(clock)
@@ -174,22 +176,22 @@ class TestPageObserver:
                 detection_ms=250, quiet_ms=1000, max_wait_ms=10_000, poll_ms=50
             )
         )
-        observer.arm(_as_page(page))
+        await observer.arm(_as_page(page))
 
         req = _FakeRequest("fetch")
         req_obj = cast(Request, cast(object, req))
         clock.schedule(50, lambda: page.emit("request", req_obj))
         clock.schedule(500, lambda: page.emit("requestfinished", req_obj))
 
-        result = observer.wait_until_settled(_as_page(page))
-        observer.disarm(_as_page(page))
+        result = await observer.wait_until_settled(_as_page(page))
+        await observer.disarm(_as_page(page))
 
         assert result.had_activity is True
         assert result.request_count == 1
         assert result.hit_cap is False
         assert 1500 <= result.elapsed_ms <= 1600
 
-    def test_untracked_image_request_does_not_delay_return(
+    async def test_untracked_image_request_does_not_delay_return(
         self, clock: _VirtualClock
     ) -> None:
         page = _FakePage(clock)
@@ -198,37 +200,37 @@ class TestPageObserver:
                 detection_ms=250, quiet_ms=1000, max_wait_ms=10_000, poll_ms=50
             )
         )
-        observer.arm(_as_page(page))
+        await observer.arm(_as_page(page))
 
         img = _FakeRequest("image")
         page.emit("request", cast(Request, cast(object, img)))
-        result = observer.wait_until_settled(_as_page(page))
-        observer.disarm(_as_page(page))
+        result = await observer.wait_until_settled(_as_page(page))
+        await observer.disarm(_as_page(page))
 
         assert result.had_activity is False
         assert result.request_count == 0
         assert result.elapsed_ms == 250
 
-    def test_continuous_mutations_stop_at_max_wait_cap(
+    async def test_continuous_mutations_stop_at_max_wait_cap(
         self, clock: _VirtualClock
     ) -> None:
         page = _FakePage(clock)
         observer = PageObserver(
             SettleConfig(detection_ms=250, quiet_ms=1000, max_wait_ms=2000, poll_ms=50)
         )
-        observer.arm(_as_page(page))
+        await observer.arm(_as_page(page))
 
         for t in range(50, 2500, 200):
             clock.schedule(t, page.trigger_mutation)
 
-        result = observer.wait_until_settled(_as_page(page))
-        observer.disarm(_as_page(page))
+        result = await observer.wait_until_settled(_as_page(page))
+        await observer.disarm(_as_page(page))
 
         assert result.had_activity is True
         assert result.hit_cap is True
         assert result.elapsed_ms == 2000
 
-    def test_main_frame_navigation_waits_for_domcontentloaded_and_rearms(
+    async def test_main_frame_navigation_waits_for_domcontentloaded_and_rearms(
         self, clock: _VirtualClock
     ) -> None:
         page = _FakePage(clock)
@@ -237,7 +239,7 @@ class TestPageObserver:
                 detection_ms=250, quiet_ms=1000, max_wait_ms=10_000, poll_ms=50
             )
         )
-        observer.arm(_as_page(page))
+        await observer.arm(_as_page(page))
 
         clock.schedule(
             50,
@@ -245,8 +247,8 @@ class TestPageObserver:
                 "framenavigated", cast(Frame, cast(object, page.main_frame))
             ),
         )
-        result = observer.wait_until_settled(_as_page(page))
-        observer.disarm(_as_page(page))
+        result = await observer.wait_until_settled(_as_page(page))
+        await observer.disarm(_as_page(page))
 
         assert result.navigated is True
         assert page.load_state_calls == ["domcontentloaded"]

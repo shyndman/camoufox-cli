@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -10,13 +11,11 @@ import signal
 import socket
 import sys
 import tempfile
-import threading
 import time
-from types import FrameType
 
 from .browser import BrowserManager
 from .commands import execute
-from .models import OkResponse, Response, ResponseData
+from .models import ErrorResponse, OkResponse, Response, ResponseData
 from .protocol import parse_command, serialize_response
 
 logger = logging.getLogger(__name__)
@@ -25,6 +24,8 @@ logger = logging.getLogger(__name__)
 # never resolves to a real path, and both files are meaningless outside the
 # process that wrote them — a clone must start unlocked, so neither is copied.
 PROFILE_LOCK_FILES: frozenset[str] = frozenset({"lock", ".parentlock"})
+READ_CHUNK_SIZE: int = 4096
+IDLE_CHECK_INTERVAL_SECONDS: float = 10.0
 
 
 class DaemonServer:
@@ -55,51 +56,58 @@ class DaemonServer:
             locale=locale,
             session=session,
         )
-        self._server_socket: socket.socket | None = None
-        self._last_activity: float = time.time()
-        self._running: bool = False
+        self._stop_event: asyncio.Event = asyncio.Event()
+        self._command_lock: asyncio.Lock = asyncio.Lock()
+        self._last_activity: float = time.monotonic()
         # Signature of the live tab set after the previous command, used to
         # inject the current tab list whenever the set of tabs changes.
         self._last_tab_sig: frozenset[int] | None = None
 
-    def start(self) -> None:
+    def start(self, *, install_signals: bool = True) -> None:
+        """Run the async daemon server until shutdown."""
+        asyncio.run(self.serve(install_signals=install_signals))
+
+    async def serve(self, *, install_signals: bool = True) -> None:
+        """Bind the Unix socket, run the idle watchdog, and serve until stopped."""
         self._cleanup_stale()
         self._write_pid()
-        self._running = True
 
-        # Start idle timeout watchdog
-        watchdog = threading.Thread(target=self._idle_watchdog, daemon=True)
-        watchdog.start()
+        self._stop_event = asyncio.Event()
+        self._command_lock = asyncio.Lock()
+        self._last_activity = time.monotonic()
 
-        # Set up signal handlers
-        _ = signal.signal(signal.SIGTERM, self._handle_signal)
-        _ = signal.signal(signal.SIGINT, self._handle_signal)
+        if self._clone_from is not None:
+            await asyncio.to_thread(self._clone_profile)
 
-        self._server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server = await asyncio.start_unix_server(
+            self._handle_connection,
+            path=self.socket_path,
+            backlog=socket.SOMAXCONN,
+        )
+        logger.info(
+            "Daemon listening on %s (backlog=%d, timeout=%ds)",
+            self.socket_path,
+            socket.SOMAXCONN,
+            self.timeout,
+        )
+
+        loop = asyncio.get_running_loop()
+        installed_signals = (
+            self._install_signal_handlers(loop) if install_signals else ()
+        )
+        watchdog = asyncio.create_task(self._idle_watchdog())
+
         try:
-            self._server_socket.bind(self.socket_path)
-            self._server_socket.listen(5)
-            self._server_socket.settimeout(1.0)  # allow periodic checks
-            self._clone_profile()
-            logger.info("Daemon listening on %s", self.socket_path)
-
-            while self._running:
-                try:
-                    conn = self._server_socket.accept()[0]
-                except TimeoutError:
-                    continue
-                except OSError:
-                    break
-
-                self._last_activity = time.time()
-                try:
-                    self._handle_connection(conn)
-                except Exception as e:
-                    logger.warning("Connection error: %s", e)
-                finally:
-                    conn.close()
+            _ = await self._stop_event.wait()
         finally:
-            self._shutdown()
+            self._remove_signal_handlers(loop, installed_signals)
+            _ = watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog
+
+            server.close()
+            await server.wait_closed()
+            await self._shutdown()
 
     def _clone_profile(self) -> None:
         """Copy the source persistent profile into the ephemeral dir so the
@@ -124,33 +132,65 @@ class DaemonServer:
             dirs_exist_ok=True,
         )
 
-    def _handle_connection(self, conn: socket.socket) -> None:
+    async def _read_command_line(self, reader: asyncio.StreamReader) -> str:
         data = b""
+
         while True:
-            chunk = conn.recv(4096)
+            chunk = await reader.read(READ_CHUNK_SIZE)
             if not chunk:
                 break
+
             data += chunk
             if b"\n" in data:
                 break
 
-        line = data.decode("utf-8").strip()
-        if not line:
-            return
+        return data.decode("utf-8").strip()
 
-        command = parse_command(line)
+    async def _handle_connection(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        self._last_activity = time.monotonic()
 
-        # The daemon's own launch mode (from --headed) decides headless, not the
-        # client, so it's applied inside execute().
-        response = execute(self.manager, command, headless=self.headless)
-        self._inject_tab_changes(response)
-        conn.sendall(serialize_response(response))
+        try:
+            line = await self._read_command_line(reader)
+            if not line:
+                logger.debug("Ignoring empty connection probe on %s", self.socket_path)
+                return
 
-        # If close command, shut down the daemon
-        if command.get("action") == "close":
-            self._running = False
+            command = parse_command(line)
+            action = command.get("action")
+            cmd_id = command.get("id", "?")
+            logger.info("Handling command %s (%s)", action, cmd_id)
 
-    def _inject_tab_changes(self, response: Response) -> None:
+            # Serialize command execution against the single BrowserManager so
+            # concurrent clients queue cleanly without racing on launch/refs/tabs.
+            async with self._command_lock:
+                # The daemon's own launch mode (from --headed) decides headless,
+                # not the client, so it's applied inside execute().
+                response = await execute(self.manager, command, headless=self.headless)
+                await self._inject_tab_changes(response)
+
+            writer.write(serialize_response(response))
+            await writer.drain()
+
+            if isinstance(response, ErrorResponse):
+                logger.warning(
+                    "Command %s (%s) returned error: %s",
+                    action,
+                    cmd_id,
+                    response.error,
+                )
+
+            if action == "close":
+                self._request_shutdown("close command")
+        except Exception as e:
+            logger.warning("Connection error: %s", e, exc_info=True)
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    async def _inject_tab_changes(self, response: Response) -> None:
         """Append the current tab list to a response when the tab set changed.
 
         Tabs can appear or disappear as a side effect of any command (e.g. a
@@ -170,38 +210,45 @@ class DaemonServer:
         if response.data is None:
             response.data = ResponseData()
         if response.data.tabs is None:
-            response.data.tabs = self.manager.get_tabs()
+            response.data.tabs = await self.manager.get_tabs()
 
-    def _idle_watchdog(self) -> None:
-        while self._running:
-            time.sleep(10)
-            if time.time() - self._last_activity > self.timeout:
-                print(
-                    f"[camoufox-cli] Idle timeout ({self.timeout}s), shutting down",
-                    file=sys.stderr,
-                )
-                self._running = False
-                # Nudge the accept() loop
-                try:
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.connect(self.socket_path)
-                    s.close()
-                except Exception:
-                    pass
+    async def _idle_watchdog(self) -> None:
+        while not self._stop_event.is_set():
+            await asyncio.sleep(IDLE_CHECK_INTERVAL_SECONDS)
+            if time.monotonic() - self._last_activity > self.timeout:
+                self._request_shutdown(f"idle timeout ({self.timeout}s)")
                 break
 
-    def _handle_signal(self, signum: int, frame: FrameType | None) -> None:
-        del signum, frame
-        self._running = False
+    def _install_signal_handlers(
+        self, loop: asyncio.AbstractEventLoop
+    ) -> tuple[signal.Signals, ...]:
+        handled = (signal.SIGTERM, signal.SIGINT)
+        for sig in handled:
+            loop.add_signal_handler(sig, self._request_shutdown, f"signal {sig.name}")
+        return handled
 
-    def _shutdown(self) -> None:
-        self.manager.close()
+    def _remove_signal_handlers(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        signals: tuple[signal.Signals, ...],
+    ) -> None:
+        for sig in signals:
+            _ = loop.remove_signal_handler(sig)
+
+    def _request_shutdown(self, reason: str) -> None:
+        if not self._stop_event.is_set():
+            logger.info("Shutdown requested (%s)", reason)
+            self._stop_event.set()
+
+    async def _shutdown(self) -> None:
+        logger.info("Shutting down daemon session=%s", self.session)
+
+        await self.manager.close()
         if self._ephemeral_dir is not None:
             shutil.rmtree(self._ephemeral_dir, ignore_errors=True)
-        if self._server_socket:
-            with contextlib.suppress(Exception):
-                self._server_socket.close()
         self._cleanup_files()
+
+        logger.info("Daemon session=%s shut down", self.session)
 
     def _cleanup_stale(self) -> None:
         """Remove stale socket file if no daemon is running."""

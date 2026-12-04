@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Literal
 from weakref import WeakKeyDictionary
 
-from playwright.sync_api import Page
+from playwright.async_api import Page
 
 from .observer import get_or_stamp_doc_id
 from .refs import RefRegistry, filter_interactive_snapshot
@@ -82,7 +82,7 @@ class SnapshotStore:
         """Return the last recorded body snapshot state for ``page``, if any."""
         return self._by_page.get(page)
 
-    def capture_explicit(
+    async def capture_explicit(
         self,
         page: Page,
         refs: RefRegistry,
@@ -92,7 +92,7 @@ class SnapshotStore:
     ) -> SnapshotOutcome:
         """Capture a full snapshot for the explicit ``snapshot`` command."""
         if selector is not None:
-            scoped_aria = page.locator(selector).aria_snapshot(mode="ai")
+            scoped_aria = await page.locator(selector).aria_snapshot(mode="ai")
             _ = refs.load_from_ai_snapshot(scoped_aria)
             file_path = self._write_snapshot_file(scoped_aria)
             content = (
@@ -103,7 +103,7 @@ class SnapshotStore:
             )
             return SnapshotOutcome(kind="full", content=content, file_path=file_path)
 
-        capture = self._capture_body(page, refs)
+        capture = await self._capture_body(page, refs)
 
         prev = self._by_page.get(page)
         if (
@@ -135,14 +135,14 @@ class SnapshotStore:
         )
         return SnapshotOutcome(kind="full", content=content, file_path=file_path)
 
-    def capture_after_action(
+    async def capture_after_action(
         self,
         page: Page,
         refs: RefRegistry,
         before: PageSnapshotState | None,
     ) -> SnapshotOutcome:
         """Capture post-action state and decide between unchanged, diff, or full."""
-        capture = self._capture_body(page, refs)
+        capture = await self._capture_body(page, refs)
         same_doc = before is not None and before.doc_id == capture.doc_id
 
         if same_doc and before is not None and capture.aria_text == before.aria_text:
@@ -173,9 +173,9 @@ class SnapshotStore:
             after=after_state, before=before, same_doc=same_doc
         )
 
-    def _capture_body(self, page: Page, refs: RefRegistry) -> _BodyCapture:
-        doc_id = get_or_stamp_doc_id(page)
-        aria_text = page.locator("body").aria_snapshot(mode="ai")
+    async def _capture_body(self, page: Page, refs: RefRegistry) -> _BodyCapture:
+        doc_id = await get_or_stamp_doc_id(page)
+        aria_text = await page.locator("body").aria_snapshot(mode="ai")
         loaded_refs = refs.load_from_ai_snapshot(aria_text)
         return _BodyCapture(doc_id=doc_id, aria_text=aria_text, refs=loaded_refs)
 

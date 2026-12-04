@@ -3,12 +3,10 @@
 import contextlib
 import json
 import os
-import signal
 import socket
 import threading
 import time
 from collections.abc import Iterator
-from unittest.mock import patch
 
 import pytest
 
@@ -50,8 +48,7 @@ def wait_for_socket(path: str, timeout: float = 10.0) -> None:
 
 def _start_daemon_thread(server: DaemonServer) -> None:
     """Start DaemonServer in a thread, skipping signal handlers (main-thread only)."""
-    with patch.object(signal, "signal"):
-        server.start()
+    server.start(install_signals=False)
 
 
 @pytest.fixture(scope="module")
