@@ -97,6 +97,17 @@ def _can_connect(
         s.close()
 
 
+def _start_daemon_process(cmd: list[str], log_path: str) -> subprocess.Popen[bytes]:
+    with open(log_path, "ab", buffering=0) as log_file:
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
 def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
     paths = resolve_runtime_paths(runtime_dir)
     os.makedirs(paths.runtime_dir, exist_ok=True)
@@ -108,15 +119,7 @@ def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
         paths.runtime_dir,
     ]
 
-    with open(paths.log_path, "ab", buffering=0) as log_file:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-
+    proc = _start_daemon_process(cmd, paths.log_path)
     logger.info("Spawned daemon pid=%d runtime_dir=%s", proc.pid, paths.runtime_dir)
 
     deadline = time.monotonic() + DAEMON_START_TIMEOUT_SECONDS
@@ -124,6 +127,23 @@ def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
         if _can_connect(paths.socket_path):
             logger.info("Daemon ready at %s", paths.socket_path)
             return
+
+        rc = proc.poll()
+        if rc is not None:
+            if rc != 0:
+                break
+            # Exiting daemon may still hold flock briefly after closing its
+            # socket; pause and re-spawn once its lock is released.
+            time.sleep(DAEMON_POLL_INTERVAL_SECONDS)
+            if _can_connect(paths.socket_path):
+                logger.info("Daemon ready at %s", paths.socket_path)
+                return
+            proc = _start_daemon_process(cmd, paths.log_path)
+            logger.info(
+                "Re-spawned daemon pid=%d runtime_dir=%s", proc.pid, paths.runtime_dir
+            )
+            continue
+
         time.sleep(DAEMON_POLL_INTERVAL_SECONDS)
 
     print(

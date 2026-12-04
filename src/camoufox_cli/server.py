@@ -11,6 +11,7 @@ import signal
 import socket
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from .browser import BrowserManager
 from .commands import execute_command, parse_command_model
@@ -41,13 +42,23 @@ IDLE_CHECK_INTERVAL_SECONDS: float = 1.0
 LOCK_FILE_MODE: int = 0o600
 
 
-def _file_inode(path: str) -> tuple[int, int] | None:
+class _FileIdentity(NamedTuple):
+    dev: int
+    ino: int
+
+
+class _CommandOutcome(NamedTuple):
+    response: Response
+    shutdown_reason: str | None = None
+
+
+def _file_identity(path: str) -> _FileIdentity | None:
     """Return ``(st_dev, st_ino)`` for ``path``, or ``None`` if missing."""
     try:
         st = os.stat(path)
     except FileNotFoundError:
         return None
-    return (st.st_dev, st.st_ino)
+    return _FileIdentity(dev=st.st_dev, ino=st.st_ino)
 
 
 @dataclass
@@ -67,7 +78,7 @@ class SessionState:
 
 
 class DaemonServer:
-    """Single-instance async daemon hosting concurrent Standalone Sessions."""
+    """Single async daemon hosting concurrent Standalone Sessions."""
 
     def __init__(
         self,
@@ -82,8 +93,8 @@ class DaemonServer:
         self._stop_event: asyncio.Event = asyncio.Event()
         self._last_daemon_activity: float = time.monotonic()
         self._lock_fd: int | None = None
-        self._owned_pid_inode: tuple[int, int] | None = None
-        self._owned_socket_inode: tuple[int, int] | None = None
+        self._owned_pid_identity: _FileIdentity | None = None
+        self._owned_socket_identity: _FileIdentity | None = None
 
     @property
     def socket_path(self) -> str:
@@ -138,7 +149,7 @@ class DaemonServer:
             path=self.paths.socket_path,
             backlog=socket.SOMAXCONN,
         )
-        self._owned_socket_inode = _file_inode(self.paths.socket_path)
+        self._owned_socket_identity = _file_identity(self.paths.socket_path)
         logger.info(
             "Daemon listening on %s (pid=%d, backlog=%d, default_timeout=%ss)",
             self.paths.socket_path,
@@ -206,20 +217,20 @@ class DaemonServer:
             os.unlink(self.paths.pid_path)
         with open(self.paths.pid_path, "w", encoding="utf-8") as f:
             _ = f.write(str(os.getpid()))
-        self._owned_pid_inode = _file_inode(self.paths.pid_path)
+        self._owned_pid_identity = _file_identity(self.paths.pid_path)
 
     def _cleanup_owned_files(self) -> None:
         # Never unlink lock_path: removing a lock file breaks flock mutual
         # exclusion across concurrent daemon spawns.
-        self._unlink_if_owned(self.paths.socket_path, self._owned_socket_inode)
-        self._unlink_if_owned(self.paths.pid_path, self._owned_pid_inode)
-        self._owned_socket_inode = None
-        self._owned_pid_inode = None
+        self._unlink_if_owned(self.paths.socket_path, self._owned_socket_identity)
+        self._unlink_if_owned(self.paths.pid_path, self._owned_pid_identity)
+        self._owned_socket_identity = None
+        self._owned_pid_identity = None
 
-    def _unlink_if_owned(self, path: str, owned_inode: tuple[int, int] | None) -> None:
-        if owned_inode is None:
+    def _unlink_if_owned(self, path: str, owned_identity: _FileIdentity | None) -> None:
+        if owned_identity is None:
             return
-        if _file_inode(path) == owned_inode:
+        if _file_identity(path) == owned_identity:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
 
@@ -250,18 +261,20 @@ class DaemonServer:
                 )
                 return
 
-            response, shutdown_reason = await self._process_line(line)
+            outcome = await self._process_line(line)
 
-            writer.write(serialize_response(response))
+            writer.write(serialize_response(outcome.response))
             await writer.drain()
 
-            if isinstance(response, ErrorResponse):
+            if isinstance(outcome.response, ErrorResponse):
                 logger.warning(
-                    "Command (%s) returned error: %s", response.id, response.error
+                    "Command (%s) returned error: %s",
+                    outcome.response.id,
+                    outcome.response.error,
                 )
 
-            if shutdown_reason is not None:
-                self._request_shutdown(shutdown_reason)
+            if outcome.shutdown_reason is not None:
+                self._request_shutdown(outcome.shutdown_reason)
         except Exception as e:
             logger.warning("Connection error: %s", e, exc_info=True)
         finally:
@@ -269,15 +282,15 @@ class DaemonServer:
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
-    async def _process_line(self, line: str) -> tuple[Response, str | None]:
+    async def _process_line(self, line: str) -> _CommandOutcome:
         try:
             raw = parse_command(line)
         except ValueError as e:
-            return (error_response("?", f"Invalid JSON: {e}"), None)
+            return _CommandOutcome(error_response("?", f"Invalid JSON: {e}"))
 
         parsed = parse_command_model(raw)
         if isinstance(parsed, ErrorResponse):
-            return (parsed, None)
+            return _CommandOutcome(parsed)
 
         logger.info(
             "Handling command %s (%s) session=%s",
@@ -287,17 +300,18 @@ class DaemonServer:
         )
 
         if isinstance(parsed, SessionsCommand):
-            return (
-                ok_response(parsed.id, {"sessions": self._active_session_names()}),
-                None,
+            return _CommandOutcome(
+                ok_response(parsed.id, {"sessions": self._active_session_names()})
             )
         if isinstance(parsed, InstallCommand):
-            return (error_response(parsed.id, f"Unknown action: {parsed.action}"), None)
+            return _CommandOutcome(
+                error_response(parsed.id, f"Unknown action: {parsed.action}")
+            )
         if isinstance(parsed, OpenCommand):
             return await self._handle_open(parsed)
         if isinstance(parsed, CloseCommand):
             return await self._handle_close(parsed)
-        return (await self._handle_session_command(parsed), None)
+        return _CommandOutcome(await self._handle_session_command(parsed))
 
     def _get_or_create_session(self, cmd: OpenCommand) -> SessionState:
         state = self._sessions.get(cmd.session)
@@ -319,7 +333,7 @@ class DaemonServer:
             )
         return state
 
-    async def _handle_open(self, cmd: OpenCommand) -> tuple[Response, str | None]:
+    async def _handle_open(self, cmd: OpenCommand) -> _CommandOutcome:
         while True:
             state = self._get_or_create_session(cmd)
             async with state.command_lock:
@@ -333,7 +347,7 @@ class DaemonServer:
                     if state.manager.is_running:
                         self._ever_launched_browser = True
                         await self._inject_tab_changes(state, response)
-                        return (response, None)
+                        return _CommandOutcome(response)
 
                     # Launch failed or did not start a Browser; drop partial state
                     # so subsequent retries start clean.
@@ -350,20 +364,20 @@ class DaemonServer:
                         if self._ever_launched_browser and not self._sessions
                         else None
                     )
-                    return (response, shutdown_reason)
+                    return _CommandOutcome(response, shutdown_reason)
                 finally:
                     state.in_flight -= 1
                     state.last_activity = time.monotonic()
 
-    async def _handle_close(self, cmd: CloseCommand) -> tuple[Response, str | None]:
+    async def _handle_close(self, cmd: CloseCommand) -> _CommandOutcome:
         state = self._sessions.get(cmd.session)
         if state is None:
             logger.info("Close requested for inactive session=%s", cmd.session)
-            return (ok_response(cmd.id, {"closed": True}), None)
+            return _CommandOutcome(ok_response(cmd.id, {"closed": True}))
 
         async with state.command_lock:
             if self._sessions.get(cmd.session) is not state:
-                return (ok_response(cmd.id, {"closed": True}), None)
+                return _CommandOutcome(ok_response(cmd.id, {"closed": True}))
 
             state.in_flight += 1
             try:
@@ -383,24 +397,24 @@ class DaemonServer:
             if self._ever_launched_browser and not self._sessions
             else None
         )
-        return (response, shutdown_reason)
+        return _CommandOutcome(response, shutdown_reason)
+
+    @staticmethod
+    def _not_launched_error(cmd: SessionCommand) -> ErrorResponse:
+        return error_response(
+            cmd.id,
+            f"Session '{cmd.session}' has no running Browser (not launched). "
+            + "Send 'open' command first.",
+        )
 
     async def _handle_session_command(self, cmd: SessionCommand) -> Response:
         state = self._sessions.get(cmd.session)
         if state is None:
-            return error_response(
-                cmd.id,
-                f"Session '{cmd.session}' has no running Browser (not launched). "
-                + "Send 'open' command first.",
-            )
+            return self._not_launched_error(cmd)
 
         async with state.command_lock:
             if self._sessions.get(cmd.session) is not state:
-                return error_response(
-                    cmd.id,
-                    f"Session '{cmd.session}' has no running Browser (not launched). "
-                    + "Send 'open' command first.",
-                )
+                return self._not_launched_error(cmd)
 
             state.in_flight += 1
             state.last_activity = time.monotonic()

@@ -664,11 +664,49 @@ class TestCliSocketSafety:
 
                 threading.Thread(target=_bind_later, daemon=True).start()
 
+            def poll(self) -> int | None:
+                return None
+
         monkeypatch.setattr(subprocess, "Popen", _FakePopen)
         monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_SECONDS", 0.02)
 
         try:
             spawn_daemon(str(tmp_path))
+            assert sock_path.exists()
+        finally:
+            for srv in srv_holder:
+                srv.close()
+
+    def test_spawn_daemon_respawns_when_child_loses_lock_to_exiting_daemon(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        sock_path = Path(get_socket_path(str(tmp_path)))
+        srv_holder: list[socket.socket] = []
+        spawns = 0
+
+        class _FlakyPopen:
+            pid: int
+
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                nonlocal spawns
+                spawns += 1
+                self.pid = 2000 + spawns
+                self._attempt: int = spawns
+                if self._attempt == 2:
+                    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    srv.bind(str(sock_path))
+                    srv.listen(4)
+                    srv_holder.append(srv)
+
+            def poll(self) -> int | None:
+                return 0 if self._attempt == 1 else None
+
+        monkeypatch.setattr(subprocess, "Popen", _FlakyPopen)
+        monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_SECONDS", 0.02)
+
+        try:
+            spawn_daemon(str(tmp_path))
+            assert spawns == 2
             assert sock_path.exists()
         finally:
             for srv in srv_holder:

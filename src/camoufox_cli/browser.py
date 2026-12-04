@@ -1,4 +1,4 @@
-"""Browser manager: launches and manages a Camoufox Browser instance."""
+"""Browser manager: launches and manages a Camoufox Browser."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import replace
+from typing import NamedTuple
 
 from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import Browser, BrowserContext, Page
@@ -65,16 +66,21 @@ def _validate_launch_config(config: BrowserLaunchConfig) -> None:
         )
 
 
+class _InitialPage(NamedTuple):
+    context: BrowserContext
+    page: Page
+
+
 async def _resolve_initial_context_page(
     result: Browser | BrowserContext,
-) -> tuple[BrowserContext, Page]:
+) -> _InitialPage:
     if isinstance(result, BrowserContext):
         pages = result.pages
         page = pages[0] if pages else await result.new_page()
-        return result, page
+        return _InitialPage(context=result, page=page)
 
     page = await result.new_page()
-    return page.context, page
+    return _InitialPage(context=page.context, page=page)
 
 
 class BrowserManager:
@@ -159,10 +165,10 @@ class BrowserManager:
             result = await camoufox.__aenter__()
             entered = True
 
-            context, page = await _resolve_initial_context_page(result)
+            initial = await _resolve_initial_context_page(result)
             self._camoufox = camoufox
-            self._context = context
-            self._page = page
+            self._context = initial.context
+            self._page = initial.page
             self._launch_config = config
             logger.info(
                 "Browser launched session=%s browser=%s (headless=%s, persistent=%s)",
@@ -234,14 +240,20 @@ class BrowserManager:
 
         return kwargs
 
-    async def _rollback_launch(self, camoufox: AsyncCamoufox | None) -> None:
+    async def _teardown_browser(
+        self,
+        camoufox: AsyncCamoufox | None,
+        *,
+        failure_label: str,
+        clear_snapshots: bool,
+    ) -> None:
         if camoufox is not None:
             try:
                 _ = await camoufox.__aexit__(None, None, None)
             except Exception:
                 logger.warning(
-                    "Error closing partial Browser during rollback "
-                    + "(session=%s browser=%s)",
+                    "%s (session=%s browser=%s)",
+                    failure_label,
                     self.session,
                     self.browser_id,
                     exc_info=True,
@@ -255,6 +267,15 @@ class BrowserManager:
         self._history_index = -1
         self.refs.clear()
         self._cleanup_ephemeral_dir()
+        if clear_snapshots:
+            self.snapshots.cleanup()
+
+    async def _rollback_launch(self, camoufox: AsyncCamoufox | None) -> None:
+        await self._teardown_browser(
+            camoufox,
+            failure_label="Error closing partial Browser during rollback",
+            clear_snapshots=False,
+        )
 
     def _cleanup_ephemeral_dir(self) -> None:
         if self._ephemeral_dir is not None:
@@ -396,30 +417,18 @@ class BrowserManager:
     async def close(self) -> None:
         """Close the Browser, delete any ephemeral clone dir, and clear state."""
         async with self._launch_lock:
-            if self._camoufox is not None:
-                try:
-                    _ = await self._camoufox.__aexit__(None, None, None)
-                except Exception:
-                    logger.warning(
-                        "Error closing browser (session=%s browser=%s)",
-                        self.session,
-                        self.browser_id,
-                        exc_info=True,
-                    )
-                self._camoufox = None
-                self._context = None
-                self._page = None
-                self._launch_config = None
-                self._history.clear()
-                self._history_index = -1
+            was_running = self._camoufox is not None
+            await self._teardown_browser(
+                self._camoufox,
+                failure_label="Error closing browser",
+                clear_snapshots=True,
+            )
+            if was_running:
                 logger.info(
                     "Browser closed session=%s browser=%s",
                     self.session,
                     self.browser_id,
                 )
-            self._cleanup_ephemeral_dir()
-            self.refs.clear()
-            self.snapshots.cleanup()
 
     @property
     def is_running(self) -> bool:

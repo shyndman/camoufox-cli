@@ -20,7 +20,7 @@ DAEMON_BASENAME: str = "camoufox-cli"
 
 @dataclass(frozen=True)
 class RuntimePaths:
-    """Resolved filesystem paths for the single daemon instance."""
+    """Resolved filesystem paths for the single daemon."""
 
     runtime_dir: str
     socket_path: str
@@ -43,7 +43,7 @@ def resolve_runtime_paths(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> RuntimePath
 
 @dataclass(frozen=True)
 class BrowserLaunchConfig:
-    """Launch options for a single Browser instance."""
+    """Launch options for a single Browser."""
 
     headless: bool = True
     persistent: str | None = None

@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import time
-from typing import Annotated, cast
+from typing import Annotated, NoReturn, cast
 
 import typer
 
@@ -202,6 +202,17 @@ def global_options(
     )
 
 
+def _abort_on_response_error(e: ops.ResponseError) -> NoReturn:
+    # Command was already delivered; the daemon may have executed it.
+    # Retrying would re-run a possibly non-idempotent action.
+    print(
+        f"Error: command sent but reply failed ({e}); "
+        + "not retrying to avoid re-running the action.",
+        file=sys.stderr,
+    )
+    raise typer.Exit(1) from e
+
+
 def _run(ctx: typer.Context, command: SessionCommand) -> None:
     f = cast(Flags, ctx.obj)
     cmd = command.model_copy(update={"session": f.session})
@@ -214,14 +225,7 @@ def _run(ctx: typer.Context, command: SessionCommand) -> None:
             print_response(response, f.json)
             return
         except ops.ResponseError as e:
-            # Command was already delivered; the daemon may have executed it.
-            # Retrying would re-run a possibly non-idempotent action.
-            print(
-                f"Error: command sent but reply failed ({e}); "
-                + "not retrying to avoid re-running the action.",
-                file=sys.stderr,
-            )
-            raise typer.Exit(1) from e
+            _abort_on_response_error(e)
         except Exception as e:
             last_err = str(e)
             if attempt < CLI_CONNECT_MAX_ATTEMPTS - 1:
@@ -628,12 +632,7 @@ def close(ctx: typer.Context) -> None:
         response = ops.send_command(sock, cmd)
         print_response(response, f.json)
     except ops.ResponseError as e:
-        print(
-            f"Error: command sent but reply failed ({e}); "
-            + "not retrying to avoid re-running the action.",
-            file=sys.stderr,
-        )
-        raise typer.Exit(1) from e
+        _abort_on_response_error(e)
     except OSError:
         print_response(OkResponse(id="r1", data=ResponseData(closed=True)), f.json)
 
