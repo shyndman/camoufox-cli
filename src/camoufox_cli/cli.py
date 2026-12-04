@@ -18,9 +18,7 @@ from .models import (
     CheckCommand,
     ClickCommand,
     CloseCommand,
-    CloseParams,
     CloseTabCommand,
-    Command,
     CookiesCommand,
     CookiesParams,
     ErrorResponse,
@@ -29,6 +27,7 @@ from .models import (
     FillCommand,
     ForwardCommand,
     HoverCommand,
+    OkResponse,
     OpenCommand,
     OpenParams,
     PathParams,
@@ -47,6 +46,7 @@ from .models import (
     ScrollParams,
     SelectCommand,
     SelectParams,
+    SessionCommand,
     SnapshotCommand,
     SnapshotParams,
     SwitchCommand,
@@ -60,9 +60,17 @@ from .models import (
     WaitCommand,
     WaitParams,
 )
-from .types import Flags, Tab
+from .types import (
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_RUNTIME_DIR,
+    DEFAULT_SESSION,
+    Flags,
+    Tab,
+)
 
 PACKAGE_NAME = "camoufox-cli"
+CLI_CONNECT_MAX_ATTEMPTS: int = 5
+CLI_CONNECT_RETRY_DELAY_SECONDS: float = 0.2
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +94,15 @@ def global_options(
     ctx: typer.Context,
     session: Annotated[
         str,
-        typer.Option("--session", help="Session name; isolates daemon and profile."),
-    ] = "default",
+        typer.Option("--session", help="Session name; isolates Browser and Tabs."),
+    ] = DEFAULT_SESSION,
+    runtime_dir: Annotated[
+        str,
+        typer.Option(
+            "--runtime-dir",
+            help="Directory for daemon socket, pid, lock, and log files.",
+        ),
+    ] = DEFAULT_RUNTIME_DIR,
     headed: Annotated[
         bool,
         typer.Option("--headed", help="Run the browser with a visible window."),
@@ -95,9 +110,11 @@ def global_options(
     timeout: Annotated[
         int,
         typer.Option(
-            "--timeout", min=1, help="Daemon idle timeout in seconds before shutdown."
+            "--timeout",
+            min=1,
+            help="Session idle timeout in seconds before closing its Browser.",
         ),
-    ] = 1800,
+    ] = DEFAULT_IDLE_TIMEOUT,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Print raw JSON instead of formatted output."),
@@ -173,6 +190,7 @@ def global_options(
             resolved = None
     ctx.obj = Flags(
         session=session,
+        runtime_dir=runtime_dir,
         headed=headed,
         timeout=timeout,
         json=json_output,
@@ -184,23 +202,15 @@ def global_options(
     )
 
 
-def _run(ctx: typer.Context, command: Command) -> None:
+def _run(ctx: typer.Context, command: SessionCommand) -> None:
     f = cast(Flags, ctx.obj)
-    ops.ensure_daemon(
-        f.session,
-        f.headed,
-        f.timeout,
-        f.persistent,
-        f.proxy,
-        f.geoip,
-        f.locale,
-        f.clone_from,
-    )
-    sock = ops.get_socket_path(f.session)
+    cmd = command.model_copy(update={"session": f.session})
+    ops.ensure_daemon(f.runtime_dir)
+    sock = ops.get_socket_path(f.runtime_dir)
     last_err = ""
-    for attempt in range(5):
+    for attempt in range(CLI_CONNECT_MAX_ATTEMPTS):
         try:
-            response = ops.send_command(sock, command)
+            response = ops.send_command(sock, cmd)
             print_response(response, f.json)
             return
         except ops.ResponseError as e:
@@ -214,10 +224,12 @@ def _run(ctx: typer.Context, command: Command) -> None:
             raise typer.Exit(1) from e
         except Exception as e:
             last_err = str(e)
-            if attempt < 4:
-                time.sleep(0.2 * (attempt + 1))
+            if attempt < CLI_CONNECT_MAX_ATTEMPTS - 1:
+                time.sleep(CLI_CONNECT_RETRY_DELAY_SECONDS * (attempt + 1))
+                ops.ensure_daemon(f.runtime_dir)
     print(
-        f"Error: Failed to connect to daemon after 5 attempts: {last_err}",
+        f"Error: Failed to connect to daemon after {CLI_CONNECT_MAX_ATTEMPTS} "
+        + f"attempts: {last_err}",
         file=sys.stderr,
     )
     raise typer.Exit(1)
@@ -234,7 +246,23 @@ def open_(
     url: Annotated[str, typer.Argument(help="URL to navigate to.")],
 ) -> None:
     """Open a URL, launching the browser if needed."""
-    _run(ctx, OpenCommand(id="r1", params=OpenParams(url=url)))
+    f = cast(Flags, ctx.obj)
+    _run(
+        ctx,
+        OpenCommand(
+            id="r1",
+            params=OpenParams(
+                url=url,
+                headless=not f.headed,
+                timeout=f.timeout,
+                persistent=f.persistent,
+                proxy=f.proxy,
+                geoip=f.geoip,
+                locale=f.locale,
+                clone_from=f.clone_from,
+            ),
+        ),
+    )
 
 
 @app.command()
@@ -569,7 +597,16 @@ def sessions(
 ) -> None:
     """List active sessions, or persistent profiles with --persistent."""
     f = cast(Flags, ctx.obj)
-    names = ops.list_persistent_sessions() if persistent else ops.list_sessions()
+    try:
+        names = (
+            ops.list_persistent_sessions()
+            if persistent
+            else ops.list_sessions(f.runtime_dir)
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        raise typer.Exit(1) from e
+
     if f.json:
         print(json.dumps(names, indent=2))
     elif not names:
@@ -582,23 +619,23 @@ def sessions(
 
 
 @app.command()
-def close(
-    ctx: typer.Context,
-    all_: Annotated[
-        bool, typer.Option("--all", help="Close every active session instead.")
-    ] = False,
-) -> None:
-    """Close the current session's browser and daemon."""
-    if all_:
-        results = ops.close_all_sessions()
-        if not results:
-            print("No active sessions.")
-            return
-        for session, err in results:
-            if err:
-                print(f"Failed to close session {session}: {err}", file=sys.stderr)
-        return
-    _run(ctx, CloseCommand(id="r1", params=CloseParams()))
+def close(ctx: typer.Context) -> None:
+    """Close the current session's Browser."""
+    f = cast(Flags, ctx.obj)
+    sock = ops.get_socket_path(f.runtime_dir)
+    cmd = CloseCommand(id="r1", session=f.session)
+    try:
+        response = ops.send_command(sock, cmd)
+        print_response(response, f.json)
+    except ops.ResponseError as e:
+        print(
+            f"Error: command sent but reply failed ({e}); "
+            + "not retrying to avoid re-running the action.",
+            file=sys.stderr,
+        )
+        raise typer.Exit(1) from e
+    except OSError:
+        print_response(OkResponse(id="r1", data=ResponseData(closed=True)), f.json)
 
 
 # ---------------------------------------------------------------------------

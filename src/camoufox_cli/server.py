@@ -1,136 +1,227 @@
-"""Unix socket server for the camoufox-cli daemon."""
+"""Single async Unix socket server for the camoufox-cli daemon."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import logging
 import os
-import shutil
 import signal
 import socket
-import sys
-import tempfile
 import time
+from dataclasses import dataclass, field
 
 from .browser import BrowserManager
-from .commands import execute
-from .models import ErrorResponse, OkResponse, Response, ResponseData
-from .protocol import parse_command, serialize_response
+from .commands import execute_command, parse_command_model
+from .models import (
+    CloseCommand,
+    ErrorResponse,
+    InstallCommand,
+    OkResponse,
+    OpenCommand,
+    Response,
+    ResponseData,
+    SessionCommand,
+    SessionCommandBase,
+    SessionsCommand,
+)
+from .protocol import error_response, ok_response, parse_command, serialize_response
+from .types import (
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_RUNTIME_DIR,
+    RuntimePaths,
+    resolve_runtime_paths,
+)
 
 logger = logging.getLogger(__name__)
 
-# Firefox's profile-in-use markers. `lock` is a symlink to "<ip>:+<pid>" that
-# never resolves to a real path, and both files are meaningless outside the
-# process that wrote them — a clone must start unlocked, so neither is copied.
-PROFILE_LOCK_FILES: frozenset[str] = frozenset({"lock", ".parentlock"})
 READ_CHUNK_SIZE: int = 4096
-IDLE_CHECK_INTERVAL_SECONDS: float = 10.0
+IDLE_CHECK_INTERVAL_SECONDS: float = 1.0
+LOCK_FILE_MODE: int = 0o600
+
+
+def _file_inode(path: str) -> tuple[int, int] | None:
+    """Return ``(st_dev, st_ino)`` for ``path``, or ``None`` if missing."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+@dataclass
+class SessionState:
+    """Per-Session state hosted inside the single daemon."""
+
+    name: str
+    browser_id: str
+    manager: BrowserManager
+    timeout: float
+    command_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_activity: float = field(default_factory=time.monotonic)
+    # Signature of the live tab set after the previous command, used to inject
+    # the current tab list whenever the set of tabs changes for this Session.
+    last_tab_sig: frozenset[int] | None = None
+    in_flight: int = 0
 
 
 class DaemonServer:
+    """Single-instance async daemon hosting concurrent Standalone Sessions."""
+
     def __init__(
         self,
-        session: str = "default",
-        headless: bool = True,
-        timeout: int = 1800,
-        persistent: str | None = None,
-        proxy: str | None = None,
-        geoip: bool = True,
-        locale: str | None = None,
-        clone_from: str | None = None,
-    ):
-        self.session: str = session
-        self.headless: bool = headless
-        self.timeout: int = timeout  # idle timeout in seconds
-        self.socket_path: str = f"/tmp/camoufox-cli-{session}.sock"
-        self.pid_path: str = f"/tmp/camoufox-cli-{session}.pid"
-        self._clone_from: str | None = clone_from
-        self._ephemeral_dir: str | None = (
-            tempfile.mkdtemp(prefix="camoufox-cli-clone-") if clone_from else None
-        )
-        self.manager: BrowserManager = BrowserManager(
-            persistent=self._ephemeral_dir or persistent,
-            proxy=proxy,
-            geoip=geoip,
-            locale=locale,
-            session=session,
-        )
+        *,
+        runtime_dir: str = DEFAULT_RUNTIME_DIR,
+        default_timeout: float = DEFAULT_IDLE_TIMEOUT,
+    ) -> None:
+        self.paths: RuntimePaths = resolve_runtime_paths(runtime_dir)
+        self.default_timeout: float = default_timeout
+        self._sessions: dict[str, SessionState] = {}
+        self._ever_launched_browser: bool = False
         self._stop_event: asyncio.Event = asyncio.Event()
-        self._command_lock: asyncio.Lock = asyncio.Lock()
-        self._last_activity: float = time.monotonic()
-        # Signature of the live tab set after the previous command, used to
-        # inject the current tab list whenever the set of tabs changes.
-        self._last_tab_sig: frozenset[int] | None = None
+        self._last_daemon_activity: float = time.monotonic()
+        self._lock_fd: int | None = None
+        self._owned_pid_inode: tuple[int, int] | None = None
+        self._owned_socket_inode: tuple[int, int] | None = None
+
+    @property
+    def socket_path(self) -> str:
+        return self.paths.socket_path
+
+    @property
+    def pid_path(self) -> str:
+        return self.paths.pid_path
+
+    @property
+    def lock_path(self) -> str:
+        return self.paths.lock_path
 
     def start(self, *, install_signals: bool = True) -> None:
         """Run the async daemon server until shutdown."""
-        asyncio.run(self.serve(install_signals=install_signals))
+        _ = asyncio.run(self.serve(install_signals=install_signals))
 
-    async def serve(self, *, install_signals: bool = True) -> None:
-        """Bind the Unix socket, run the idle watchdog, and serve until stopped."""
-        self._cleanup_stale()
-        self._write_pid()
+    async def serve(self, *, install_signals: bool = True) -> bool:
+        """Claim daemon lock, bind Unix socket, and serve until shutdown."""
+        lock_fd = self._acquire_lock()
+        if lock_fd is None:
+            return False
 
+        self._lock_fd = lock_fd
         self._stop_event = asyncio.Event()
-        self._command_lock = asyncio.Lock()
-        self._last_activity = time.monotonic()
+        self._last_daemon_activity = time.monotonic()
 
-        if self._clone_from is not None:
-            await asyncio.to_thread(self._clone_profile)
-
-        server = await asyncio.start_unix_server(
-            self._handle_connection,
-            path=self.socket_path,
-            backlog=socket.SOMAXCONN,
-        )
-        logger.info(
-            "Daemon listening on %s (backlog=%d, timeout=%ds)",
-            self.socket_path,
-            socket.SOMAXCONN,
-            self.timeout,
-        )
-
+        server: asyncio.Server | None = None
+        watchdog: asyncio.Task[None] | None = None
         loop = asyncio.get_running_loop()
-        installed_signals = (
-            self._install_signal_handlers(loop) if install_signals else ()
-        )
-        watchdog = asyncio.create_task(self._idle_watchdog())
+        installed_signals: tuple[signal.Signals, ...] = ()
 
         try:
+            server = await self._bind_socket()
+            if install_signals:
+                installed_signals = self._install_signal_handlers(loop)
+            watchdog = asyncio.create_task(self._idle_watchdog())
             _ = await self._stop_event.wait()
         finally:
             self._remove_signal_handlers(loop, installed_signals)
+            await self._teardown_server(server, watchdog)
+
+        return True
+
+    async def _bind_socket(self) -> asyncio.Server:
+        self._write_pid()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.paths.socket_path)
+
+        server = await asyncio.start_unix_server(
+            self._handle_connection,
+            path=self.paths.socket_path,
+            backlog=socket.SOMAXCONN,
+        )
+        self._owned_socket_inode = _file_inode(self.paths.socket_path)
+        logger.info(
+            "Daemon listening on %s (pid=%d, backlog=%d, default_timeout=%ss)",
+            self.paths.socket_path,
+            os.getpid(),
+            socket.SOMAXCONN,
+            self.default_timeout,
+        )
+        return server
+
+    async def _teardown_server(
+        self, server: asyncio.Server | None, watchdog: asyncio.Task[None] | None
+    ) -> None:
+        if watchdog is not None:
             _ = watchdog.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await watchdog
 
+        if server is not None:
             server.close()
             await server.wait_closed()
-            await self._shutdown()
 
-    def _clone_profile(self) -> None:
-        """Copy the source persistent profile into the ephemeral dir so the
-        session starts with the human's cookies/identity and writes nothing
-        back."""
-        if self._clone_from is None or self._ephemeral_dir is None:
-            return
-        # ponytail: copies the whole profile dir; if huge caches ever push the
-        # copy past the client's socket-wait, exclude cache subdirs. Source is
-        # read-only.
-        #
-        # symlinks=True copies links as links instead of resolving them: a
-        # profile left behind by an unclean shutdown carries a dangling `lock`
-        # symlink, and following it raised shutil.Error before the daemon ever
-        # bound its socket — every clone of that profile died with the client
-        # seeing only a connection reset.
-        _ = shutil.copytree(
-            self._clone_from,
-            self._ephemeral_dir,
-            symlinks=True,
-            ignore=shutil.ignore_patterns(*PROFILE_LOCK_FILES),
-            dirs_exist_ok=True,
+        await self._shutdown_all_sessions()
+        self._cleanup_owned_files()
+        self._release_lock()
+        logger.info("Daemon shut down (pid=%d)", os.getpid())
+
+    def _acquire_lock(self) -> int | None:
+        os.makedirs(self.paths.runtime_dir, exist_ok=True)
+        fd = os.open(self.paths.lock_path, os.O_CREAT | os.O_RDWR, LOCK_FILE_MODE)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            existing_pid = self._read_pid_best_effort()
+            logger.info(
+                "Daemon already running (lock held on %s, pid=%s); exiting",
+                self.paths.lock_path,
+                existing_pid,
+            )
+            return None
+
+        logger.info(
+            "Claimed daemon lock %s (pid=%d)", self.paths.lock_path, os.getpid()
         )
+        return fd
+
+    def _read_pid_best_effort(self) -> str:
+        try:
+            with open(self.paths.pid_path, encoding="utf-8") as f:
+                return f.read().strip() or "?"
+        except OSError:
+            return "?"
+
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            fd = self._lock_fd
+            self._lock_fd = None
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _write_pid(self) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.paths.pid_path)
+        with open(self.paths.pid_path, "w", encoding="utf-8") as f:
+            _ = f.write(str(os.getpid()))
+        self._owned_pid_inode = _file_inode(self.paths.pid_path)
+
+    def _cleanup_owned_files(self) -> None:
+        # Never unlink lock_path: removing a lock file breaks flock mutual
+        # exclusion across concurrent daemon spawns.
+        self._unlink_if_owned(self.paths.socket_path, self._owned_socket_inode)
+        self._unlink_if_owned(self.paths.pid_path, self._owned_pid_inode)
+        self._owned_socket_inode = None
+        self._owned_pid_inode = None
+
+    def _unlink_if_owned(self, path: str, owned_inode: tuple[int, int] | None) -> None:
+        if owned_inode is None:
+            return
+        if _file_inode(path) == owned_inode:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
 
     async def _read_command_line(self, reader: asyncio.StreamReader) -> str:
         data = b""
@@ -149,40 +240,28 @@ class DaemonServer:
     async def _handle_connection(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        self._last_activity = time.monotonic()
+        self._last_daemon_activity = time.monotonic()
 
         try:
             line = await self._read_command_line(reader)
             if not line:
-                logger.debug("Ignoring empty connection probe on %s", self.socket_path)
+                logger.debug(
+                    "Ignoring empty connection probe on %s", self.paths.socket_path
+                )
                 return
 
-            command = parse_command(line)
-            action = command.get("action")
-            cmd_id = command.get("id", "?")
-            logger.info("Handling command %s (%s)", action, cmd_id)
-
-            # Serialize command execution against the single BrowserManager so
-            # concurrent clients queue cleanly without racing on launch/refs/tabs.
-            async with self._command_lock:
-                # The daemon's own launch mode (from --headed) decides headless,
-                # not the client, so it's applied inside execute().
-                response = await execute(self.manager, command, headless=self.headless)
-                await self._inject_tab_changes(response)
+            response, shutdown_reason = await self._process_line(line)
 
             writer.write(serialize_response(response))
             await writer.drain()
 
             if isinstance(response, ErrorResponse):
                 logger.warning(
-                    "Command %s (%s) returned error: %s",
-                    action,
-                    cmd_id,
-                    response.error,
+                    "Command (%s) returned error: %s", response.id, response.error
                 )
 
-            if action == "close":
-                self._request_shutdown("close command")
+            if shutdown_reason is not None:
+                self._request_shutdown(shutdown_reason)
         except Exception as e:
             logger.warning("Connection error: %s", e, exc_info=True)
         finally:
@@ -190,34 +269,229 @@ class DaemonServer:
             with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
-    async def _inject_tab_changes(self, response: Response) -> None:
-        """Append the current tab list to a response when the tab set changed.
+    async def _process_line(self, line: str) -> tuple[Response, str | None]:
+        try:
+            raw = parse_command(line)
+        except ValueError as e:
+            return (error_response("?", f"Invalid JSON: {e}"), None)
 
-        Tabs can appear or disappear as a side effect of any command (e.g. a
-        click opening a popup), so the daemon tracks the live tab set and
-        surfaces the full list whenever it differs from the previous command.
-        """
-        if not isinstance(response, OkResponse) or not self.manager.is_running:
+        parsed = parse_command_model(raw)
+        if isinstance(parsed, ErrorResponse):
+            return (parsed, None)
+
+        logger.info(
+            "Handling command %s (%s) session=%s",
+            parsed.action,
+            parsed.id,
+            parsed.session if isinstance(parsed, SessionCommandBase) else "-",
+        )
+
+        if isinstance(parsed, SessionsCommand):
+            return (
+                ok_response(parsed.id, {"sessions": self._active_session_names()}),
+                None,
+            )
+        if isinstance(parsed, InstallCommand):
+            return (error_response(parsed.id, f"Unknown action: {parsed.action}"), None)
+        if isinstance(parsed, OpenCommand):
+            return await self._handle_open(parsed)
+        if isinstance(parsed, CloseCommand):
+            return await self._handle_close(parsed)
+        return (await self._handle_session_command(parsed), None)
+
+    def _get_or_create_session(self, cmd: OpenCommand) -> SessionState:
+        state = self._sessions.get(cmd.session)
+        if state is None:
+            browser_id = cmd.session
+            manager = BrowserManager(session=cmd.session, browser_id=browser_id)
+            state = SessionState(
+                name=cmd.session,
+                browser_id=browser_id,
+                manager=manager,
+                timeout=cmd.params.timeout,
+            )
+            self._sessions[cmd.session] = state
+            logger.info(
+                "Created Session state session=%s browser=%s (timeout=%ss)",
+                state.name,
+                state.browser_id,
+                state.timeout,
+            )
+        return state
+
+    async def _handle_open(self, cmd: OpenCommand) -> tuple[Response, str | None]:
+        while True:
+            state = self._get_or_create_session(cmd)
+            async with state.command_lock:
+                if self._sessions.get(cmd.session) is not state:
+                    continue
+
+                state.in_flight += 1
+                state.last_activity = time.monotonic()
+                try:
+                    response = await execute_command(state.manager, cmd)
+                    if state.manager.is_running:
+                        self._ever_launched_browser = True
+                        await self._inject_tab_changes(state, response)
+                        return (response, None)
+
+                    # Launch failed or did not start a Browser; drop partial state
+                    # so subsequent retries start clean.
+                    if self._sessions.get(cmd.session) is state:
+                        _ = self._sessions.pop(cmd.session, None)
+                    logger.info(
+                        "Cleaned up non-running Session session=%s browser=%s "
+                        + "after open",
+                        state.name,
+                        state.browser_id,
+                    )
+                    shutdown_reason = (
+                        "last Browser closed"
+                        if self._ever_launched_browser and not self._sessions
+                        else None
+                    )
+                    return (response, shutdown_reason)
+                finally:
+                    state.in_flight -= 1
+                    state.last_activity = time.monotonic()
+
+    async def _handle_close(self, cmd: CloseCommand) -> tuple[Response, str | None]:
+        state = self._sessions.get(cmd.session)
+        if state is None:
+            logger.info("Close requested for inactive session=%s", cmd.session)
+            return (ok_response(cmd.id, {"closed": True}), None)
+
+        async with state.command_lock:
+            if self._sessions.get(cmd.session) is not state:
+                return (ok_response(cmd.id, {"closed": True}), None)
+
+            state.in_flight += 1
+            try:
+                response = await execute_command(state.manager, cmd)
+                _ = self._sessions.pop(cmd.session, None)
+                logger.info(
+                    "Closed Session session=%s browser=%s (remaining=%d)",
+                    state.name,
+                    state.browser_id,
+                    len(self._sessions),
+                )
+            finally:
+                state.in_flight -= 1
+
+        shutdown_reason = (
+            "last Browser closed"
+            if self._ever_launched_browser and not self._sessions
+            else None
+        )
+        return (response, shutdown_reason)
+
+    async def _handle_session_command(self, cmd: SessionCommand) -> Response:
+        state = self._sessions.get(cmd.session)
+        if state is None:
+            return error_response(
+                cmd.id,
+                f"Session '{cmd.session}' has no running Browser (not launched). "
+                + "Send 'open' command first.",
+            )
+
+        async with state.command_lock:
+            if self._sessions.get(cmd.session) is not state:
+                return error_response(
+                    cmd.id,
+                    f"Session '{cmd.session}' has no running Browser (not launched). "
+                    + "Send 'open' command first.",
+                )
+
+            state.in_flight += 1
+            state.last_activity = time.monotonic()
+            try:
+                response = await execute_command(state.manager, cmd)
+                await self._inject_tab_changes(state, response)
+                return response
+            finally:
+                state.in_flight -= 1
+                state.last_activity = time.monotonic()
+
+    def _active_session_names(self) -> list[str]:
+        return sorted(
+            name for name, state in self._sessions.items() if state.manager.is_running
+        )
+
+    async def _inject_tab_changes(
+        self, state: SessionState, response: Response
+    ) -> None:
+        """Append the Session's current tab list when its tab set changed."""
+        if not isinstance(response, OkResponse) or not state.manager.is_running:
             return
         try:
-            pages = self.manager.get_context().pages
+            pages = state.manager.get_context().pages
         except RuntimeError:
             return
         sig = frozenset(id(p) for p in pages)
-        if sig == self._last_tab_sig:
+        if sig == state.last_tab_sig:
             return
-        self._last_tab_sig = sig
+        state.last_tab_sig = sig
         if response.data is None:
             response.data = ResponseData()
         if response.data.tabs is None:
-            response.data.tabs = await self.manager.get_tabs()
+            response.data.tabs = await state.manager.get_tabs()
 
     async def _idle_watchdog(self) -> None:
         while not self._stop_event.is_set():
             await asyncio.sleep(IDLE_CHECK_INTERVAL_SECONDS)
-            if time.monotonic() - self._last_activity > self.timeout:
-                self._request_shutdown(f"idle timeout ({self.timeout}s)")
+            now = time.monotonic()
+
+            for state in list(self._sessions.values()):
+                if (
+                    state.in_flight == 0
+                    and not state.command_lock.locked()
+                    and now - state.last_activity > state.timeout
+                ):
+                    await self._reap_idle_session(state)
+
+            if (
+                not self._sessions
+                and not self._ever_launched_browser
+                and now - self._last_daemon_activity > self.default_timeout
+            ):
+                self._request_shutdown(
+                    f"idle timeout ({self.default_timeout}s) with no Browser launched"
+                )
                 break
+
+    async def _reap_idle_session(self, state: SessionState) -> None:
+        async with state.command_lock:
+            if self._sessions.get(state.name) is not state:
+                return
+            if state.in_flight > 0:
+                return
+            idle_for = time.monotonic() - state.last_activity
+            if idle_for <= state.timeout:
+                return
+
+            logger.info(
+                "Session idle timeout reached (%.1fs > %ss); "
+                + "closing session=%s browser=%s",
+                idle_for,
+                state.timeout,
+                state.name,
+                state.browser_id,
+            )
+            await state.manager.close()
+            _ = self._sessions.pop(state.name, None)
+
+        if self._ever_launched_browser and not self._sessions:
+            self._request_shutdown("last Browser closed after idle timeout")
+
+    async def _shutdown_all_sessions(self) -> None:
+        for state in list(self._sessions.values()):
+            logger.info(
+                "Closing session=%s browser=%s during daemon shutdown",
+                state.name,
+                state.browser_id,
+            )
+            await state.manager.close()
+        self._sessions.clear()
 
     def _install_signal_handlers(
         self, loop: asyncio.AbstractEventLoop
@@ -239,46 +513,3 @@ class DaemonServer:
         if not self._stop_event.is_set():
             logger.info("Shutdown requested (%s)", reason)
             self._stop_event.set()
-
-    async def _shutdown(self) -> None:
-        logger.info("Shutting down daemon session=%s", self.session)
-
-        await self.manager.close()
-        if self._ephemeral_dir is not None:
-            shutil.rmtree(self._ephemeral_dir, ignore_errors=True)
-        self._cleanup_files()
-
-        logger.info("Daemon session=%s shut down", self.session)
-
-    def _cleanup_stale(self) -> None:
-        """Remove stale socket file if no daemon is running."""
-        if os.path.exists(self.socket_path):
-            # Check if another daemon is using it
-            if os.path.exists(self.pid_path):
-                alive = False
-                pid = None
-                try:
-                    with open(self.pid_path) as f:
-                        pid = int(f.read().strip())
-                    os.kill(pid, 0)
-                    alive = True  # process exists and we can signal it
-                except PermissionError:
-                    alive = True  # process exists, owned by another user (EPERM)
-                except (ProcessLookupError, ValueError):
-                    pass  # stale pid or corrupt pid file, clean up
-                if alive:
-                    print(
-                        f"[camoufox-cli] Daemon already running (pid {pid})",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
-            os.unlink(self.socket_path)
-
-    def _write_pid(self) -> None:
-        with open(self.pid_path, "w") as f:
-            _ = f.write(str(os.getpid()))
-
-    def _cleanup_files(self) -> None:
-        for path in (self.socket_path, self.pid_path):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)

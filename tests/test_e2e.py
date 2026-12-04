@@ -7,16 +7,15 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 from camoufox_cli.models import OkResponse, Response, ResponseData, response_adapter
 from camoufox_cli.server import DaemonServer
+from camoufox_cli.types import resolve_runtime_paths
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
-TEST_SESSION = f"e2e-test-{os.getpid()}-{int(time.time())}"
-SOCK_PATH = f"/tmp/camoufox-cli-{TEST_SESSION}.sock"
-PID_PATH = f"/tmp/camoufox-cli-{TEST_SESSION}.pid"
 
 
 def send_command(sock_path: str, cmd: dict[str, object]) -> Response:
@@ -52,16 +51,18 @@ def _start_daemon_thread(server: DaemonServer) -> None:
 
 
 @pytest.fixture(scope="module")
-def daemon() -> Iterator[str]:
+def daemon(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Start a DaemonServer in a background thread for all e2e tests."""
-    server = DaemonServer(session=TEST_SESSION, headless=True, timeout=300)
+    runtime_dir = str(tmp_path_factory.mktemp("e2e-daemon"))
+    paths = resolve_runtime_paths(runtime_dir)
+    server = DaemonServer(runtime_dir=runtime_dir, default_timeout=300)
     thread = threading.Thread(target=_start_daemon_thread, args=(server,), daemon=True)
     thread.start()
-    wait_for_socket(SOCK_PATH)
+    wait_for_socket(paths.socket_path)
 
     # Open fixture page
     resp = send_command(
-        SOCK_PATH,
+        paths.socket_path,
         {
             "id": "setup",
             "action": "open",
@@ -70,11 +71,13 @@ def daemon() -> Iterator[str]:
     )
     assert resp.success is True
 
-    yield SOCK_PATH
+    yield paths.socket_path
 
     # Shut down daemon
     with contextlib.suppress(Exception):
-        _ = send_command(SOCK_PATH, {"id": "teardown", "action": "close", "params": {}})
+        _ = send_command(
+            paths.socket_path, {"id": "teardown", "action": "close", "params": {}}
+        )
     thread.join(timeout=10)
 
 
@@ -255,19 +258,253 @@ class TestE2E:
     def test_cookies(self, daemon: str):
         assert data(cmd(daemon, "cookies", {"op": "list"})).cookies is not None
 
-    def test_close_shuts_down_daemon(self):
-        """Close command shuts down the daemon (run last, standalone)."""
-        session = f"e2e-close-{os.getpid()}-{int(time.time())}"
-        sock = f"/tmp/camoufox-cli-{session}.sock"
-        server = DaemonServer(session=session, headless=True, timeout=60)
+    def test_close_shuts_down_daemon(self, tmp_path: Path):
+        """Close command on last Browser shuts down the daemon immediately."""
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout=300)
         thread = threading.Thread(
             target=_start_daemon_thread, args=(server,), daemon=True
         )
         thread.start()
-        wait_for_socket(sock)
+        wait_for_socket(paths.socket_path)
 
-        resp = send_command(sock, {"id": "r1", "action": "close", "params": {}})
+        assert ok(
+            send_command(
+                paths.socket_path,
+                {
+                    "id": "o1",
+                    "action": "open",
+                    "session": "only",
+                    "params": {"url": FIXTURE_URL},
+                },
+            )
+        ).success
+
+        resp = send_command(
+            paths.socket_path,
+            {"id": "r1", "action": "close", "session": "only", "params": {}},
+        )
         assert resp.success is True
 
         thread.join(timeout=10)
-        assert not os.path.exists(sock)
+        assert not thread.is_alive()
+        assert not os.path.exists(paths.socket_path)
+        assert not os.path.exists(paths.pid_path)
+        assert os.path.exists(paths.lock_path)
+
+    def test_concurrent_standalone_sessions_isolated_and_nonblocking(
+        self, tmp_path: Path
+    ):
+        """Two Standalone Sessions run concurrently with isolated cookies/DOM."""
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout=300)
+        thread = threading.Thread(
+            target=_start_daemon_thread, args=(server,), daemon=True
+        )
+        thread.start()
+        wait_for_socket(paths.socket_path)
+
+        try:
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "oa",
+                        "action": "open",
+                        "session": "session-a",
+                        "params": {"url": FIXTURE_URL},
+                    },
+                )
+            ).success
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ob",
+                        "action": "open",
+                        "session": "session-b",
+                        "params": {"url": "data:text/html,<h1>SessionB</h1>"},
+                    },
+                )
+            ).success
+
+            sessions = data(
+                send_command(
+                    paths.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+                )
+            ).sessions
+            assert sessions == ["session-a", "session-b"]
+
+            # Verify DOM & localStorage isolation between Standalone Sessions.
+            _ = ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "seta",
+                        "action": "eval",
+                        "session": "session-a",
+                        "params": {"expression": "window.__tag = 'A'"},
+                    },
+                )
+            )
+            tag_b = data(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "getb",
+                        "action": "eval",
+                        "session": "session-b",
+                        "params": {"expression": "window.__tag || null"},
+                    },
+                )
+            ).result
+            assert tag_b is None
+
+            # Verify non-blocking execution: slow wait on session-a does not
+            # block session-b.
+            wait_results: list[Response] = []
+
+            def _slow_wait() -> None:
+                wait_results.append(
+                    send_command(
+                        paths.socket_path,
+                        {
+                            "id": "wa",
+                            "action": "wait",
+                            "session": "session-a",
+                            "params": {"ms": 1500},
+                        },
+                    )
+                )
+
+            wait_thread = threading.Thread(target=_slow_wait)
+            t0 = time.monotonic()
+            wait_thread.start()
+            time.sleep(0.1)
+
+            fast_resp = send_command(
+                paths.socket_path,
+                {"id": "fb", "action": "title", "session": "session-b", "params": {}},
+            )
+            fast_elapsed = time.monotonic() - t0
+            assert ok(fast_resp).success
+            assert fast_elapsed < 1.0
+
+            wait_thread.join(timeout=10)
+            assert len(wait_results) == 1
+            assert ok(wait_results[0]).success
+        finally:
+            with contextlib.suppress(Exception):
+                _ = send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ca",
+                        "action": "close",
+                        "session": "session-a",
+                        "params": {},
+                    },
+                )
+            with contextlib.suppress(Exception):
+                _ = send_command(
+                    paths.socket_path,
+                    {
+                        "id": "cb",
+                        "action": "close",
+                        "session": "session-b",
+                        "params": {},
+                    },
+                )
+            thread.join(timeout=10)
+
+    def test_per_session_idle_timeout_e2e(self, tmp_path: Path):
+        """Idle Standalone Session times out without disturbing sibling Session."""
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout=300)
+        thread = threading.Thread(
+            target=_start_daemon_thread, args=(server,), daemon=True
+        )
+        thread.start()
+        wait_for_socket(paths.socket_path)
+
+        try:
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "os",
+                        "action": "open",
+                        "session": "short",
+                        "params": {"url": FIXTURE_URL, "timeout": 2},
+                    },
+                )
+            ).success
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ol",
+                        "action": "open",
+                        "session": "long",
+                        "params": {"url": FIXTURE_URL, "timeout": 60},
+                    },
+                )
+            ).success
+
+            # Wait for 'short' to exceed its 2s idle timeout and be reaped.
+            deadline = time.monotonic() + 8.0
+            sessions: list[str] | None = None
+            while time.monotonic() < deadline:
+                sessions = data(
+                    send_command(
+                        paths.socket_path,
+                        {"id": "ls", "action": "sessions", "params": {}},
+                    )
+                ).sessions
+                if sessions == ["long"]:
+                    break
+                time.sleep(0.25)
+
+            assert sessions == ["long"]
+            assert thread.is_alive()
+
+            # Sibling 'long' continues working normally.
+            assert (
+                data(
+                    send_command(
+                        paths.socket_path,
+                        {
+                            "id": "tl",
+                            "action": "title",
+                            "session": "long",
+                            "params": {},
+                        },
+                    )
+                ).title
+                == "Test Fixture"
+            )
+
+            # Closing 'long' (last Browser) shuts down daemon immediately.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {"id": "cl", "action": "close", "session": "long", "params": {}},
+                )
+            ).success
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert not os.path.exists(paths.socket_path)
+            assert not os.path.exists(paths.pid_path)
+            assert os.path.exists(paths.lock_path)
+        finally:
+            if thread.is_alive():
+                with contextlib.suppress(Exception):
+                    _ = send_command(
+                        paths.socket_path,
+                        {
+                            "id": "cl2",
+                            "action": "close",
+                            "session": "long",
+                            "params": {},
+                        },
+                    )
+                thread.join(timeout=10)

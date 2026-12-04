@@ -7,17 +7,30 @@ imports it as ``from . import operations as ops`` and calls everything as
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import os
 import socket
 import subprocess
 import sys
 import time
 
-from .models import Command, Response, command_adapter, response_adapter
+from .models import (
+    Command,
+    ErrorResponse,
+    Response,
+    SessionsCommand,
+    command_adapter,
+    response_adapter,
+)
+from .types import DEFAULT_RUNTIME_DIR, resolve_runtime_paths
 
-SOCKET_PREFIX = "/tmp/camoufox-cli-"
+logger = logging.getLogger(__name__)
+
 PROFILES_DIR = os.path.expanduser("~/.camoufox-cli/profiles")
+DAEMON_CONNECT_TIMEOUT_SECONDS: float = 2.0
+DAEMON_START_TIMEOUT_SECONDS: float = 5.0
+DAEMON_POLL_INTERVAL_SECONDS: float = 0.05
+SOCKET_READ_CHUNK_SIZE: int = 4096
 
 
 class ResponseError(Exception):
@@ -32,70 +45,71 @@ class ResponseError(Exception):
         self.cause: Exception = cause
 
 
-def get_socket_path(session: str) -> str:
-    return f"{SOCKET_PREFIX}{session}.sock"
+def get_socket_path(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> str:
+    return resolve_runtime_paths(runtime_dir).socket_path
 
 
-def get_log_path(session: str) -> str:
-    return f"{SOCKET_PREFIX}{session}.log"
+def get_pid_path(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> str:
+    return resolve_runtime_paths(runtime_dir).pid_path
+
+
+def get_lock_path(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> str:
+    return resolve_runtime_paths(runtime_dir).lock_path
+
+
+def get_log_path(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> str:
+    return resolve_runtime_paths(runtime_dir).log_path
 
 
 def send_command(sock_path: str, command: Command) -> Response:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.connect(sock_path)
-    s.sendall(command_adapter.dump_json(command) + b"\n")
-    s.shutdown(socket.SHUT_WR)
-    # Past this point the command is on the wire; any failure reading the
-    # reply is a ResponseError, never a retryable connect-phase error.
     try:
-        data = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            data += chunk
-        return response_adapter.validate_json(data)
-    except Exception as e:
-        raise ResponseError(e) from e
+        s.connect(sock_path)
+        s.sendall(command_adapter.dump_json(command) + b"\n")
+        s.shutdown(socket.SHUT_WR)
+        # Past this point the command is on the wire; any failure reading the
+        # reply is a ResponseError, never a retryable connect-phase error.
+        try:
+            data = b""
+            while True:
+                chunk = s.recv(SOCKET_READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                data += chunk
+            return response_adapter.validate_json(data)
+        except Exception as e:
+            raise ResponseError(e) from e
     finally:
         s.close()
 
 
-def spawn_daemon(
-    session: str,
-    headed: bool,
-    timeout: int,
-    persistent: str | None,
-    proxy: str | None = None,
-    geoip: bool = True,
-    locale: str | None = None,
-    clone_from: str | None = None,
-) -> None:
+def _can_connect(
+    sock_path: str, timeout: float = DAEMON_CONNECT_TIMEOUT_SECONDS
+) -> bool:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
+    paths = resolve_runtime_paths(runtime_dir)
+    os.makedirs(paths.runtime_dir, exist_ok=True)
     cmd = [
         sys.executable,
         "-m",
         "camoufox_cli",
-        "--session",
-        session,
-        "--timeout",
-        str(timeout),
+        "--runtime-dir",
+        paths.runtime_dir,
     ]
-    if headed:
-        cmd.append("--headed")
-    if persistent:
-        cmd.extend(["--persistent", persistent])
-    if proxy:
-        cmd.extend(["--proxy", proxy])
-    if not geoip:
-        cmd.append("--no-geoip")
-    if locale:
-        cmd.extend(["--locale", locale])
-    if clone_from:
-        cmd.extend(["--clone-from", clone_from])
 
-    log_path = get_log_path(session)
-    with open(log_path, "ab", buffering=0) as log_file:
-        _ = subprocess.Popen(
+    with open(paths.log_path, "ab", buffering=0) as log_file:
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=log_file,
@@ -103,54 +117,40 @@ def spawn_daemon(
             start_new_session=True,
         )
 
-    sock_path = get_socket_path(session)
-    for _ in range(50):
-        if os.path.exists(sock_path):
+    logger.info("Spawned daemon pid=%d runtime_dir=%s", proc.pid, paths.runtime_dir)
+
+    deadline = time.monotonic() + DAEMON_START_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if _can_connect(paths.socket_path):
+            logger.info("Daemon ready at %s", paths.socket_path)
             return
-        time.sleep(0.1)
+        time.sleep(DAEMON_POLL_INTERVAL_SECONDS)
 
     print(
-        f"Error: Daemon did not start within 5 seconds; see {log_path}", file=sys.stderr
+        f"Error: Daemon did not start within {int(DAEMON_START_TIMEOUT_SECONDS)} "
+        + f"seconds; see {paths.log_path}",
+        file=sys.stderr,
     )
     sys.exit(1)
 
 
-def ensure_daemon(
-    session: str,
-    headed: bool,
-    timeout: int,
-    persistent: str | None,
-    proxy: str | None = None,
-    geoip: bool = True,
-    locale: str | None = None,
-    clone_from: str | None = None,
-) -> None:
-    sock_path = get_socket_path(session)
-    if os.path.exists(sock_path):
-        # Verify daemon is actually alive by trying to connect
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(2)
-            s.connect(sock_path)
-            s.close()
-            return
-        except (ConnectionRefusedError, OSError):
-            # Stale socket from a dead daemon — clean up
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(sock_path)
-    spawn_daemon(session, headed, timeout, persistent, proxy, geoip, locale, clone_from)
+def ensure_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
+    if _can_connect(get_socket_path(runtime_dir)):
+        return
+    spawn_daemon(runtime_dir)
 
 
-def list_sessions() -> list[str]:
-    sessions: list[str] = []
+def list_sessions(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> list[str]:
     try:
-        for name in os.listdir("/tmp"):
-            if name.startswith("camoufox-cli-") and name.endswith(".sock"):
-                sessions.append(name[len("camoufox-cli-") : -len(".sock")])
+        response = send_command(get_socket_path(runtime_dir), SessionsCommand(id="r1"))
     except OSError:
-        pass
-    sessions.sort()
-    return sessions
+        return []
+
+    if isinstance(response, ErrorResponse):
+        raise RuntimeError(response.error)
+    if response.data is None or response.data.sessions is None:
+        return []
+    return list(response.data.sessions)
 
 
 def get_profile_path(session: str) -> str:
@@ -178,25 +178,6 @@ def install_browser(with_deps: bool) -> None:
     print("[camoufox-cli] Browser installed.", file=sys.stderr)
     if with_deps:
         _install_system_deps()
-
-
-def close_all_sessions() -> list[tuple[str, str | None]]:
-    """Send ``close`` to every active session.
-
-    Returns ``(session, error-or-None)`` per session.
-    """
-    from .models import CloseCommand, CloseParams
-
-    results: list[tuple[str, str | None]] = []
-    for session in list_sessions():
-        try:
-            _ = send_command(
-                get_socket_path(session), CloseCommand(id="r1", params=CloseParams())
-            )
-            results.append((session, None))
-        except Exception as e:  # transport/daemon failure is per-session, keep going
-            results.append((session, str(e)))
-    return results
 
 
 _APT_DEPS = [

@@ -4,6 +4,7 @@ import importlib.metadata
 import json
 import os
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -43,12 +44,19 @@ from camoufox_cli.models import (
     TypeCommand,
     UrlCommand,
     WaitCommand,
+    command_adapter,
+    response_adapter,
 )
 from camoufox_cli.operations import (
     ResponseError,
+    ensure_daemon,
+    get_lock_path,
     get_log_path,
+    get_pid_path,
     get_socket_path,
+    list_sessions,
     send_command,
+    spawn_daemon,
 )
 from camoufox_cli.types import Tab
 
@@ -71,31 +79,13 @@ def _profiles_empty() -> list[str]:
 def cap(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     """Intercept the daemon transport so commands are captured, not sent.
 
-    ``box["flags"]`` is the positional tuple passed to ``ensure_daemon`` and
+    ``box["runtime_dir"]`` is passed to ``ensure_daemon`` and
     ``box["command"]`` is the typed command that ``_run`` would transmit.
     """
     box: dict[str, object] = {}
 
-    def fake_ensure(
-        session: str,
-        headed: bool,
-        timeout: int,
-        persistent: str | None,
-        proxy: str | None,
-        geoip: bool,
-        locale: str | None,
-        clone_from: str | None = None,
-    ) -> None:
-        box["flags"] = (
-            session,
-            headed,
-            timeout,
-            persistent,
-            proxy,
-            geoip,
-            locale,
-            clone_from,
-        )
+    def fake_ensure(runtime_dir: str) -> None:
+        box["runtime_dir"] = runtime_dir
 
     def fake_send(_sock_path: str, command: Command) -> OkResponse:
         box["command"] = command
@@ -142,10 +132,54 @@ class TestCli:
         assert result.exit_code == 0
         assert isinstance(cap["command"], TitleCommand)
 
-    def test_close(self, cap: dict[str, object]):
-        result = runner.invoke(app, ["close"])
+    def test_close(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        sent: list[tuple[str, Command]] = []
+
+        def fake_send(sock_path: str, command: Command) -> OkResponse:
+            sent.append((sock_path, command))
+            return OkResponse(id="r1", data=ResponseData(closed=True))
+
+        def fail_ensure(_runtime_dir: str) -> None:
+            raise AssertionError("close must not spawn daemon")
+
+        monkeypatch.setattr(ops, "send_command", fake_send)
+        monkeypatch.setattr(ops, "ensure_daemon", fail_ensure)
+
+        result = runner.invoke(
+            app, ["--runtime-dir", str(tmp_path), "--session", "s1", "close"]
+        )
         assert result.exit_code == 0
-        assert isinstance(cap["command"], CloseCommand)
+        assert len(sent) == 1
+        assert sent[0][0] == str(tmp_path / "camoufox-cli.sock")
+        assert isinstance(sent[0][1], CloseCommand)
+        assert sent[0][1].session == "s1"
+
+    def test_close_unreachable_does_not_spawn_daemon(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        def fail_ensure(_runtime_dir: str) -> None:
+            raise AssertionError("close must not spawn daemon")
+
+        monkeypatch.setattr(ops, "ensure_daemon", fail_ensure)
+        result = runner.invoke(app, ["--runtime-dir", str(tmp_path), "--json", "close"])
+        assert result.exit_code == 0
+        payload = response_adapter.validate_json(result.output)
+        assert isinstance(payload, OkResponse)
+        assert payload.data is not None
+        assert payload.data.closed is True
+
+    def test_close_all_flag_removed(self, cap: dict[str, object]):
+        result = runner.invoke(app, ["close", "--all"])
+        assert result.exit_code != 0
+        assert "command" not in cap
+
+    def test_close_wire_rejects_all_param(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            _ = command_adapter.validate_python(
+                {"id": "r1", "action": "close", "params": {"all": True}}
+            )
 
     # --- Snapshot ---
     def test_snapshot_basic(self, cap: dict[str, object]):
@@ -409,37 +443,70 @@ class TestCli:
     def test_persistent_bare_resolves_default_path(self, cap: dict[str, object]):
         result = runner.invoke(app, ["--persistent", "open", "https://x"])
         assert result.exit_code == 0
-        flags = cap["flags"]
-        assert isinstance(flags, tuple)
-        assert flags[3] == os.path.expanduser("~/.camoufox-cli/profiles/default")
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.persistent == os.path.expanduser(
+            "~/.camoufox-cli/profiles/default"
+        )
 
     def test_user_data_dir_explicit_path(self, cap: dict[str, object]):
         result = runner.invoke(app, ["--user-data-dir", "/tmp/p", "open", "https://x"])
         assert result.exit_code == 0
-        flags = cap["flags"]
-        assert isinstance(flags, tuple)
-        assert flags[3] == "/tmp/p"
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.persistent == "/tmp/p"
 
     def test_no_persistence_is_none(self, cap: dict[str, object]):
         result = runner.invoke(app, ["open", "https://x"])
         assert result.exit_code == 0
-        flags = cap["flags"]
-        assert isinstance(flags, tuple)
-        assert flags[3] is None
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.persistent is None
 
     def test_no_geoip(self, cap: dict[str, object]):
         result = runner.invoke(app, ["--no-geoip", "open", "https://x"])
         assert result.exit_code == 0
-        flags = cap["flags"]
-        assert isinstance(flags, tuple)
-        assert flags[5] is False
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.geoip is False
 
-    def test_session_flag(self, cap: dict[str, object]):
-        result = runner.invoke(app, ["--session", "s1", "open", "https://x"])
+    def test_open_carries_all_launch_options(self, cap: dict[str, object]):
+        result = runner.invoke(
+            app,
+            [
+                "--session",
+                "s1",
+                "--runtime-dir",
+                "/tmp/rt",
+                "--headed",
+                "--timeout",
+                "45",
+                "--proxy",
+                "http://127.0.0.1:8080",
+                "--no-geoip",
+                "--locale",
+                "en-GB",
+                "open",
+                "https://x",
+            ],
+        )
         assert result.exit_code == 0
-        flags = cap["flags"]
-        assert isinstance(flags, tuple)
-        assert flags[0] == "s1"
+        assert cap["runtime_dir"] == "/tmp/rt"
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.session == "s1"
+        assert cmd.params.headless is False
+        assert cmd.params.timeout == 45
+        assert cmd.params.proxy == "http://127.0.0.1:8080"
+        assert cmd.params.geoip is False
+        assert cmd.params.locale == "en-GB"
+
+    def test_session_flag_forwarded_on_non_open(self, cap: dict[str, object]):
+        result = runner.invoke(app, ["--session", "s1", "url"])
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, UrlCommand)
+        assert cmd.session == "s1"
 
     # --- Flag ordering: global options must precede the subcommand ---
     def test_option_after_subcommand_rejected(self, cap: dict[str, object]):
@@ -450,7 +517,7 @@ class TestCli:
     # --- sessions listing ---
     def test_sessions_persistent_lists_profiles(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(ops, "list_persistent_sessions", _profiles_ab)
-        monkeypatch.setattr(ops, "list_sessions", _active_live)
+        monkeypatch.setattr(ops, "list_sessions", lambda _rd="/tmp": _active_live())
         result = runner.invoke(app, ["sessions", "--persistent"])
         assert result.exit_code == 0
         assert f"From {ops.PROFILES_DIR}/:" in result.output
@@ -458,10 +525,27 @@ class TestCli:
 
     def test_sessions_active_by_default(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(ops, "list_persistent_sessions", _profiles_ab)
-        monkeypatch.setattr(ops, "list_sessions", _active_live)
+        monkeypatch.setattr(ops, "list_sessions", lambda _rd="/tmp": _active_live())
         result = runner.invoke(app, ["sessions"])
         assert result.exit_code == 0
         assert result.output.split() == ["live"]
+
+    def test_sessions_without_daemon_prints_none_and_never_spawns(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        def fail_spawn(_rd: str) -> None:
+            raise AssertionError("sessions must not spawn daemon")
+
+        monkeypatch.setattr(ops, "spawn_daemon", fail_spawn)
+        result = runner.invoke(app, ["--runtime-dir", str(tmp_path), "sessions"])
+        assert result.exit_code == 0
+        assert result.output.strip() == "No active sessions."
+
+        result_json = runner.invoke(
+            app, ["--runtime-dir", str(tmp_path), "--json", "sessions"]
+        )
+        assert result_json.exit_code == 0
+        assert json.loads(result_json.output) == []
 
     def test_sessions_persistent_empty_message(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(ops, "list_persistent_sessions", _profiles_empty)
@@ -479,10 +563,11 @@ class TestCli:
             ["--session", "work", "--clone-from", "src", "open", "https://x"],
         )
         assert result.exit_code == 0
-        flags = cap["flags"]
-        assert isinstance(flags, tuple)
-        assert flags[7] == str(tmp_path / "src")
-        assert flags[3] is None
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.session == "work"
+        assert cmd.params.clone_from == str(tmp_path / "src")
+        assert cmd.params.persistent is None
 
     def test_clone_from_missing_source_errors(
         self, cap: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -510,23 +595,84 @@ class TestCli:
         assert result.exit_code == 0
         assert result.output.strip() == f"v{importlib.metadata.version('camoufox-cli')}"
         assert "command" not in cap
-        assert "flags" not in cap
+        assert "runtime_dir" not in cap
 
 
-class TestGetSocketPath:
-    def test_default_session(self):
-        assert get_socket_path("default") == "/tmp/camoufox-cli-default.sock"
+class TestRuntimePaths:
+    def test_default_runtime_dir_paths(self):
+        assert get_socket_path() == "/tmp/camoufox-cli.sock"
+        assert get_pid_path() == "/tmp/camoufox-cli.pid"
+        assert get_lock_path() == "/tmp/camoufox-cli.lock"
+        assert get_log_path() == "/tmp/camoufox-cli.log"
 
-    def test_custom_session(self):
-        assert get_socket_path("my-session") == "/tmp/camoufox-cli-my-session.sock"
+    def test_custom_runtime_dir_paths(self):
+        assert get_socket_path("/tmp/rt") == "/tmp/rt/camoufox-cli.sock"
+        assert get_pid_path("/tmp/rt") == "/tmp/rt/camoufox-cli.pid"
+        assert get_lock_path("/tmp/rt") == "/tmp/rt/camoufox-cli.lock"
+        assert get_log_path("/tmp/rt") == "/tmp/rt/camoufox-cli.log"
 
 
-class TestGetLogPath:
-    def test_default_session(self):
-        assert get_log_path("default") == "/tmp/camoufox-cli-default.log"
+class TestCliSocketSafety:
+    def test_ensure_daemon_never_unlinks_stale_socket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        sock_path = Path(get_socket_path(str(tmp_path)))
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.close()  # stale bound socket with nobody listening
 
-    def test_custom_session(self):
-        assert get_log_path("my-session") == "/tmp/camoufox-cli-my-session.log"
+        spawn_calls: list[str] = []
+        monkeypatch.setattr(ops, "spawn_daemon", spawn_calls.append)
+
+        ensure_daemon(str(tmp_path))
+
+        assert spawn_calls == [str(tmp_path)]
+        assert sock_path.exists()
+
+    def test_list_sessions_with_stale_socket_never_unlinks_and_returns_empty(
+        self, tmp_path: Path
+    ):
+        sock_path = Path(get_socket_path(str(tmp_path)))
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.close()
+
+        assert list_sessions(str(tmp_path)) == []
+        assert sock_path.exists()
+
+    def test_spawn_daemon_polls_connect_past_stale_socket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        sock_path = Path(get_socket_path(str(tmp_path)))
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(sock_path))
+        stale.close()
+
+        srv_holder: list[socket.socket] = []
+
+        class _FakePopen:
+            pid: int = 12345
+
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                def _bind_later() -> None:
+                    time.sleep(0.08)
+                    sock_path.unlink(missing_ok=True)
+                    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    srv.bind(str(sock_path))
+                    srv.listen(4)
+                    srv_holder.append(srv)
+
+                threading.Thread(target=_bind_later, daemon=True).start()
+
+        monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+        monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_SECONDS", 0.02)
+
+        try:
+            spawn_daemon(str(tmp_path))
+            assert sock_path.exists()
+        finally:
+            for srv in srv_holder:
+                srv.close()
 
 
 class TestListPersistentSessions:

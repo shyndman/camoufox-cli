@@ -22,6 +22,8 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
+from .types import DEFAULT_IDLE_TIMEOUT, DEFAULT_SESSION, Tab
+
 # ===========================================================================
 # Wire protocol — commands
 # ===========================================================================
@@ -49,52 +51,59 @@ class _Command(BaseModel):
     id: str
 
 
+class SessionCommandBase(_Command):
+    """Base wire envelope for Session-scoped commands."""
+
+    session: str = DEFAULT_SESSION
+
+
 # --- Navigation ------------------------------------------------------------
 
 
 class OpenParams(_Params):
     url: str
-    # Injected by the daemon from its launch preference if absent.
     headless: bool = True
+    timeout: float = Field(default=DEFAULT_IDLE_TIMEOUT, ge=0)
+    persistent: str | None = None
+    proxy: str | None = None
+    geoip: bool = True
+    locale: str | None = None
+    clone_from: str | None = None
 
 
-class OpenCommand(_Command):
+class OpenCommand(SessionCommandBase):
     action: Literal["open"] = "open"
     params: OpenParams
 
 
-class BackCommand(_Command):
+class BackCommand(SessionCommandBase):
     action: Literal["back"] = "back"
     params: _NoParams = _NoParams()
 
 
-class ForwardCommand(_Command):
+class ForwardCommand(SessionCommandBase):
     action: Literal["forward"] = "forward"
     params: _NoParams = _NoParams()
 
 
-class ReloadCommand(_Command):
+class ReloadCommand(SessionCommandBase):
     action: Literal["reload"] = "reload"
     params: _NoParams = _NoParams()
 
 
-class UrlCommand(_Command):
+class UrlCommand(SessionCommandBase):
     action: Literal["url"] = "url"
     params: _NoParams = _NoParams()
 
 
-class TitleCommand(_Command):
+class TitleCommand(SessionCommandBase):
     action: Literal["title"] = "title"
     params: _NoParams = _NoParams()
 
 
-class CloseParams(_Params):
-    all: bool = False
-
-
-class CloseCommand(_Command):
+class CloseCommand(SessionCommandBase):
     action: Literal["close"] = "close"
-    params: CloseParams = CloseParams()
+    params: _NoParams = _NoParams()
 
 
 # --- Snapshot --------------------------------------------------------------
@@ -105,7 +114,7 @@ class SnapshotParams(_Params):
     selector: str | None = None
 
 
-class SnapshotCommand(_Command):
+class SnapshotCommand(SessionCommandBase):
     action: Literal["snapshot"] = "snapshot"
     params: SnapshotParams = SnapshotParams()
 
@@ -117,17 +126,17 @@ class RefParams(_Params):
     ref: str
 
 
-class ClickCommand(_Command):
+class ClickCommand(SessionCommandBase):
     action: Literal["click"] = "click"
     params: RefParams
 
 
-class CheckCommand(_Command):
+class CheckCommand(SessionCommandBase):
     action: Literal["check"] = "check"
     params: RefParams
 
 
-class HoverCommand(_Command):
+class HoverCommand(SessionCommandBase):
     action: Literal["hover"] = "hover"
     params: RefParams
 
@@ -139,12 +148,12 @@ class RefTextParams(_Params):
     wpm: float = 60.0
 
 
-class FillCommand(_Command):
+class FillCommand(SessionCommandBase):
     action: Literal["fill"] = "fill"
     params: RefTextParams
 
 
-class TypeCommand(_Command):
+class TypeCommand(SessionCommandBase):
     action: Literal["type"] = "type"
     params: RefTextParams
 
@@ -154,7 +163,7 @@ class SelectParams(_Params):
     value: str
 
 
-class SelectCommand(_Command):
+class SelectCommand(SessionCommandBase):
     action: Literal["select"] = "select"
     params: SelectParams
 
@@ -163,7 +172,7 @@ class PressParams(_Params):
     key: str
 
 
-class PressCommand(_Command):
+class PressCommand(SessionCommandBase):
     action: Literal["press"] = "press"
     params: PressParams
 
@@ -175,7 +184,7 @@ class TextParams(_Params):
     target: str
 
 
-class TextCommand(_Command):
+class TextCommand(SessionCommandBase):
     action: Literal["text"] = "text"
     params: TextParams
 
@@ -184,7 +193,7 @@ class EvalParams(_Params):
     expression: str
 
 
-class EvalCommand(_Command):
+class EvalCommand(SessionCommandBase):
     action: Literal["eval"] = "eval"
     params: EvalParams
 
@@ -194,7 +203,7 @@ class ScreenshotParams(_Params):
     full_page: bool = False
 
 
-class ScreenshotCommand(_Command):
+class ScreenshotCommand(SessionCommandBase):
     action: Literal["screenshot"] = "screenshot"
     params: ScreenshotParams = ScreenshotParams()
 
@@ -203,7 +212,7 @@ class PathParams(_Params):
     path: str
 
 
-class PdfCommand(_Command):
+class PdfCommand(SessionCommandBase):
     action: Literal["pdf"] = "pdf"
     params: PathParams
 
@@ -223,7 +232,7 @@ class ScrollParams(_Params):
     amount: int = 500
 
 
-class ScrollCommand(_Command):
+class ScrollCommand(SessionCommandBase):
     action: Literal["scroll"] = "scroll"
     params: ScrollParams
 
@@ -236,7 +245,7 @@ class WaitParams(_Params):
     url: str | None = None
 
 
-class WaitCommand(_Command):
+class WaitCommand(SessionCommandBase):
     action: Literal["wait"] = "wait"
     params: WaitParams
 
@@ -244,7 +253,7 @@ class WaitCommand(_Command):
 # --- Tab management --------------------------------------------------------
 
 
-class TabsCommand(_Command):
+class TabsCommand(SessionCommandBase):
     action: Literal["tabs"] = "tabs"
     params: _NoParams = _NoParams()
 
@@ -253,17 +262,17 @@ class SwitchParams(_Params):
     index: int
 
 
-class SwitchCommand(_Command):
+class SwitchCommand(SessionCommandBase):
     action: Literal["switch"] = "switch"
     params: SwitchParams
 
 
-class CloseTabCommand(_Command):
+class CloseTabCommand(SessionCommandBase):
     action: Literal["close-tab"] = "close-tab"
     params: _NoParams = _NoParams()
 
 
-# --- Install / sessions (handled CLI-side, never reach the daemon) ---------
+# --- Install / sessions ----------------------------------------------------
 
 
 class InstallParams(_Params):
@@ -288,14 +297,14 @@ class CookiesParams(_Params):
     path: str | None = None
 
 
-class CookiesCommand(_Command):
+class CookiesCommand(SessionCommandBase):
     action: Literal["cookies"] = "cookies"
     params: CookiesParams = CookiesParams()
 
 
 # --- The discriminated union ----------------------------------------------
 
-Command = Annotated[
+SessionCommand = Annotated[
     OpenCommand
     | BackCommand
     | ForwardCommand
@@ -320,9 +329,12 @@ Command = Annotated[
     | TabsCommand
     | SwitchCommand
     | CloseTabCommand
-    | InstallCommand
-    | SessionsCommand
     | CookiesCommand,
+    Field(discriminator="action"),
+]
+
+Command = Annotated[
+    SessionCommand | InstallCommand | SessionsCommand,
     Field(discriminator="action"),
 ]
 
@@ -356,7 +368,8 @@ class ResponseData(BaseModel):
     base64: str | None = None
     closed: bool | None = None
     count: int | None = None
-    tabs: list["Tab"] | None = None
+    tabs: list[Tab] | None = None
+    sessions: list[str] | None = None
     cookies: list[dict[str, JsonValue]] | None = None
 
 
@@ -455,8 +468,5 @@ class Identity(BaseModel):
     fingerprint: dict[str, JsonValue]
     config: Config = Field(default_factory=Config)
 
-
-# Resolve the forward ref to the TypedDict in types.py.
-from .types import Tab  # noqa: E402  (deferred to avoid a cycle at import time)
 
 _ = ResponseData.model_rebuild()
