@@ -3,7 +3,7 @@
 from typing import cast
 
 import pytest
-from playwright.sync_api import BrowserContext, Page
+from playwright.async_api import BrowserContext, Page
 
 from camoufox_cli.browser import BrowserManager
 from camoufox_cli.types import ProxySettings
@@ -14,10 +14,10 @@ class FakePage:
         self.url: str = url
         self.closed: bool = False
 
-    def bring_to_front(self) -> None:
+    async def bring_to_front(self) -> None:
         pass
 
-    def close(self) -> None:
+    async def close(self) -> None:
         self.closed = True
 
 
@@ -40,33 +40,33 @@ def _manager(pages: list[FakePage], active: FakePage) -> BrowserManager:
 
 
 class TestCloseCurrentTab:
-    def test_normal_close_switches_to_neighbor(self) -> None:
+    async def test_normal_close_switches_to_neighbor(self) -> None:
         a, b, c = FakePage("https://a"), FakePage("https://b"), FakePage("https://c")
         manager = _manager([a, b, c], c)
 
-        manager.close_current_tab()
+        await manager.close_current_tab()
 
         assert c.closed is True
         assert manager.get_page() is b
 
-    def test_external_close_recovers_without_crash(self) -> None:
+    async def test_external_close_recovers_without_crash(self) -> None:
         """Active tab closed externally is not in ctx.pages; promote a survivor."""
         a, b = FakePage("https://a"), FakePage("https://b")
         gone = FakePage("https://gone")
         manager = _manager([a, b], gone)
 
-        manager.close_current_tab()
+        await manager.close_current_tab()
 
         assert manager.get_page() in (a, b)
         # The tab is already gone; we must not call close() on it.
         assert gone.closed is False
 
-    def test_refuses_to_close_last_tab(self) -> None:
+    async def test_refuses_to_close_last_tab(self) -> None:
         only = FakePage("https://only")
         manager = _manager([only], only)
 
         with pytest.raises(RuntimeError, match="last tab"):
-            manager.close_current_tab()
+            await manager.close_current_tab()
 
 
 class _RecordingContext:
@@ -86,12 +86,12 @@ class _LaunchBrowser:
     def __init__(self, context: _RecordingContext) -> None:
         self._context: _RecordingContext = context
 
-    def new_page(self) -> _LaunchPage:
+    async def new_page(self) -> _LaunchPage:
         return _LaunchPage(self._context)
 
 
-class _FakeCamoufox:
-    """Stand-in for camoufox.sync_api.Camoufox capturing launch kwargs."""
+class _FakeAsyncCamoufox:
+    """Stand-in for camoufox.async_api.AsyncCamoufox capturing launch kwargs."""
 
     last_kwargs: "dict[str, object] | None" = None
 
@@ -99,10 +99,10 @@ class _FakeCamoufox:
         type(self).last_kwargs = kwargs
         self._context: _RecordingContext = _RecordingContext()
 
-    def __enter__(self) -> _LaunchBrowser:
+    async def __aenter__(self) -> _LaunchBrowser:
         return _LaunchBrowser(self._context)
 
-    def __exit__(self, *exc: object) -> bool:
+    async def __aexit__(self, *exc: object) -> bool:
         return False
 
 
@@ -112,31 +112,31 @@ class TestProxyCredentialScoping:
     every origin). Native proxy auth via the launch kwarg handles the CONNECT
     tunnel instead."""
 
-    def _launch(self, monkeypatch: pytest.MonkeyPatch) -> BrowserManager:
+    async def _launch(self, monkeypatch: pytest.MonkeyPatch) -> BrowserManager:
         import camoufox_cli.browser as browser_mod
 
         monkeypatch.setattr(browser_mod, "_ensure_browser_installed", lambda: None)
-        monkeypatch.setattr(browser_mod, "Camoufox", _FakeCamoufox)
-        _FakeCamoufox.last_kwargs = None
+        monkeypatch.setattr(browser_mod, "AsyncCamoufox", _FakeAsyncCamoufox)
+        _FakeAsyncCamoufox.last_kwargs = None
         mgr = BrowserManager(
             proxy="http://user:secretpass@proxy.example:8899", geoip=False
         )
-        mgr.launch(headless=True)
+        await mgr.launch(headless=True)
         return mgr
 
-    def test_no_proxy_authorization_header_is_broadcast(
+    async def test_no_proxy_authorization_header_is_broadcast(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        mgr = self._launch(monkeypatch)
+        mgr = await self._launch(monkeypatch)
         # The fake camoufox wires a _RecordingContext in as the page context.
         context = cast(_RecordingContext, cast(object, mgr.get_context()))
         assert context.extra_headers_calls == []
 
-    def test_credentials_passed_to_native_proxy_auth(
+    async def test_credentials_passed_to_native_proxy_auth(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _ = self._launch(monkeypatch)
-        kwargs = _FakeCamoufox.last_kwargs
+        _ = await self._launch(monkeypatch)
+        kwargs = _FakeAsyncCamoufox.last_kwargs
         assert kwargs is not None
         proxy = cast(ProxySettings, kwargs["proxy"])
         assert proxy.get("username") == "user"

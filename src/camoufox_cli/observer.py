@@ -10,15 +10,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypedDict, TypeVar, cast
 
-from playwright.sync_api import (
+from playwright.async_api import (
     Error as PlaywrightError,
 )
-from playwright.sync_api import (
+from playwright.async_api import (
     Frame,
     Page,
     Request,
 )
-from playwright.sync_api import (
+from playwright.async_api import (
     TimeoutError as PlaywrightTimeoutError,
 )
 
@@ -119,10 +119,12 @@ class _MutationProbe(TypedDict):
     idleMs: float
 
 
-def get_or_stamp_doc_id(page: Page) -> str:
+async def get_or_stamp_doc_id(page: Page) -> str:
     """Return the current document's Symbol-backed ID, stamping one if absent."""
     fresh_id = uuid.uuid4().hex
-    return cast("str", page.evaluate(_STAMP_DOC_ID_JS, [DOC_ID_SYMBOL_KEY, fresh_id]))
+    return cast(
+        "str", await page.evaluate(_STAMP_DOC_ID_JS, [DOC_ID_SYMBOL_KEY, fresh_id])
+    )
 
 
 def _is_context_reset_error(exc: PlaywrightError) -> bool:
@@ -145,7 +147,7 @@ class PageObserver:
         self._last_activity_at: float = 0.0
         self._last_seen_mutations: int = 0
 
-    def arm(self, page: Page) -> None:
+    async def arm(self, page: Page) -> None:
         """Attach Playwright event listeners and an isolated DOM MutationObserver."""
         self._page = page
         self._pending_requests.clear()
@@ -162,22 +164,22 @@ class PageObserver:
         page.on("requestfailed", self._on_request_done)
         page.on("framenavigated", self._on_frame_navigated)
 
-        self._install_mutation_observer(page)
+        await self._install_mutation_observer(page)
         logger.debug("Armed page observer on %s", page.url)
 
-    def wait_until_settled(self, page: Page) -> SettleResult:
+    async def wait_until_settled(self, page: Page) -> SettleResult:
         """Wait for any post-action navigation, network, or DOM activity to settle."""
         start = time.monotonic()
 
-        if not self._detect_initial_activity(page, start):
+        if not await self._detect_initial_activity(page, start):
             elapsed_ms = round((time.monotonic() - start) * 1000)
             return self._finish_result(elapsed_ms=elapsed_ms, hit_cap=False)
 
-        hit_cap = self._wait_for_quiescence(page, start)
+        hit_cap = await self._wait_for_quiescence(page, start)
         elapsed_ms = round((time.monotonic() - start) * 1000)
         return self._finish_result(elapsed_ms=elapsed_ms, hit_cap=hit_cap)
 
-    def disarm(self, page: Page) -> None:
+    async def disarm(self, page: Page) -> None:
         """Remove Playwright listeners and disconnect the JS MutationObserver."""
         page.remove_listener("request", self._on_request)
         page.remove_listener("requestfinished", self._on_request_done)
@@ -186,7 +188,8 @@ class PageObserver:
 
         with contextlib.suppress(PlaywrightError):
             _ = cast(
-                "None", page.evaluate(_DISARM_OBSERVER_JS, MUTATION_STATE_SYMBOL_KEY)
+                "None",
+                await page.evaluate(_DISARM_OBSERVER_JS, MUTATION_STATE_SYMBOL_KEY),
             )
 
         self._pending_requests.clear()
@@ -214,9 +217,9 @@ class PageObserver:
         )
         return result
 
-    def _detect_initial_activity(self, page: Page, start: float) -> bool:
+    async def _detect_initial_activity(self, page: Page, start: float) -> bool:
         deadline = start + self._config.detection_ms / 1000.0
-        return self._poll_until(
+        return await self._poll_until(
             page,
             start,
             deadline,
@@ -225,10 +228,10 @@ class PageObserver:
             ),
         )
 
-    def _wait_for_quiescence(self, page: Page, start: float) -> bool:
+    async def _wait_for_quiescence(self, page: Page, start: float) -> bool:
         deadline = start + self._config.max_wait_ms / 1000.0
         quiet_s = self._config.quiet_ms / 1000.0
-        settled = self._poll_until(
+        settled = await self._poll_until(
             page,
             start,
             deadline,
@@ -240,7 +243,7 @@ class PageObserver:
         )
         return not settled
 
-    def _poll_until(
+    async def _poll_until(
         self,
         page: Page,
         start: float,
@@ -248,8 +251,8 @@ class PageObserver:
         is_done: Callable[[], bool],
     ) -> bool:
         while True:
-            self._drain_navigation(page, start)
-            self._sync_mutations(page)
+            await self._drain_navigation(page, start)
+            await self._sync_mutations(page)
 
             if is_done():
                 return True
@@ -258,9 +261,9 @@ class PageObserver:
             if remaining_ms <= 0:
                 return False
 
-            page.wait_for_timeout(min(self._config.poll_ms, remaining_ms))
+            await page.wait_for_timeout(min(self._config.poll_ms, remaining_ms))
 
-    def _drain_navigation(self, page: Page, start: float) -> None:
+    async def _drain_navigation(self, page: Page, start: float) -> None:
         if not self._nav_pending:
             return
 
@@ -268,7 +271,7 @@ class PageObserver:
         remaining_ms = max(1, self._config.max_wait_ms - elapsed_ms)
 
         try:
-            page.wait_for_load_state("domcontentloaded", timeout=remaining_ms)
+            await page.wait_for_load_state("domcontentloaded", timeout=remaining_ms)
         except PlaywrightTimeoutError:
             logger.debug(
                 "Timed out waiting for domcontentloaded after %dms", remaining_ms
@@ -276,15 +279,15 @@ class PageObserver:
         finally:
             self._nav_pending = False
 
-        self._install_mutation_observer(page)
+        await self._install_mutation_observer(page)
         self._last_seen_mutations = 0
         self._last_activity_at = time.monotonic()
 
-    def _sync_mutations(self, page: Page) -> None:
-        probe = self._read_mutation_state(page)
+    async def _sync_mutations(self, page: Page) -> None:
+        probe = await self._read_mutation_state(page)
         if probe is None:
             if not self._nav_pending:
-                self._install_mutation_observer(page)
+                await self._install_mutation_observer(page)
                 self._last_seen_mutations = 0
             return
 
@@ -300,17 +303,17 @@ class PageObserver:
         idle_s = max(0.0, probe["idleMs"]) / 1000.0
         self._last_activity_at = max(self._last_activity_at, time.monotonic() - idle_s)
 
-    def _install_mutation_observer(self, page: Page) -> None:
-        _ = self._eval_mutation_js(page, _INSTALL_OBSERVER_JS, None)
+    async def _install_mutation_observer(self, page: Page) -> None:
+        _ = await self._eval_mutation_js(page, _INSTALL_OBSERVER_JS, None)
 
-    def _read_mutation_state(self, page: Page) -> _MutationProbe | None:
-        return self._eval_mutation_js(
+    async def _read_mutation_state(self, page: Page) -> _MutationProbe | None:
+        return await self._eval_mutation_js(
             page, _READ_MUTATION_JS, cast("_MutationProbe | None", None)
         )
 
-    def _eval_mutation_js(self, page: Page, script: str, fallback: _T) -> _T:
+    async def _eval_mutation_js(self, page: Page, script: str, fallback: _T) -> _T:
         try:
-            return cast("_T", page.evaluate(script, MUTATION_STATE_SYMBOL_KEY))
+            return cast("_T", await page.evaluate(script, MUTATION_STATE_SYMBOL_KEY))
         except PlaywrightError as exc:
             if _is_context_reset_error(exc):
                 logger.debug("Inferred navigation from execution context reset")

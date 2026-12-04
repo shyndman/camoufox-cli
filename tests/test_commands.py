@@ -1,9 +1,12 @@
 """Tests for command dispatch and execution logic."""
 
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import cast
 
 import pytest
+from playwright.async_api import Page
 
 from camoufox_cli.browser import BrowserManager
 from camoufox_cli.commands import execute
@@ -20,24 +23,24 @@ class TestDispatch:
     def setup_method(self):
         self.manager = BrowserManager()
 
-    def test_unknown_action(self):
-        resp = execute(
+    async def test_unknown_action(self):
+        resp = await execute(
             self.manager, {"id": "r1", "action": "nonexistent", "params": {}}
         )
         assert resp.success is False
         assert "Unknown action" in resp.error
 
-    def test_missing_action(self):
-        resp = execute(self.manager, {"id": "r1", "params": {}})
+    async def test_missing_action(self):
+        resp = await execute(self.manager, {"id": "r1", "params": {}})
         assert resp.success is False
         assert "Unknown action" in resp.error
 
-    def test_preserves_command_id(self):
-        resp = execute(self.manager, {"id": "test-123", "action": "nonexistent"})
+    async def test_preserves_command_id(self):
+        resp = await execute(self.manager, {"id": "test-123", "action": "nonexistent"})
         assert resp.id == "test-123"
 
-    def test_default_id(self):
-        resp = execute(self.manager, {"action": "nonexistent"})
+    async def test_default_id(self):
+        resp = await execute(self.manager, {"action": "nonexistent"})
         assert resp.id == "?"
 
 
@@ -49,61 +52,73 @@ class TestCommandValidation:
     def setup_method(self):
         self.manager = BrowserManager()
 
-    def test_open_missing_url(self):
-        resp = execute(self.manager, {"id": "r1", "action": "open", "params": {}})
+    async def test_open_missing_url(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "open", "params": {}})
         assert resp.success is False
         assert "url" in resp.error.lower()
 
-    def test_click_missing_ref(self):
-        resp = execute(self.manager, {"id": "r1", "action": "click", "params": {}})
+    async def test_click_missing_ref(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "click", "params": {}}
+        )
         assert resp.success is False
         assert "ref" in resp.error.lower()
 
-    def test_fill_missing_ref(self):
-        resp = execute(self.manager, {"id": "r1", "action": "fill", "params": {}})
+    async def test_fill_missing_ref(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "fill", "params": {}})
         assert resp.success is False
         assert "ref" in resp.error.lower()
 
-    def test_type_missing_ref(self):
-        resp = execute(self.manager, {"id": "r1", "action": "type", "params": {}})
+    async def test_type_missing_ref(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "type", "params": {}})
         assert resp.success is False
 
-    def test_select_missing_ref(self):
-        resp = execute(self.manager, {"id": "r1", "action": "select", "params": {}})
+    async def test_select_missing_ref(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "select", "params": {}}
+        )
         assert resp.success is False
 
-    def test_check_missing_ref(self):
-        resp = execute(self.manager, {"id": "r1", "action": "check", "params": {}})
+    async def test_check_missing_ref(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "check", "params": {}}
+        )
         assert resp.success is False
 
-    def test_hover_missing_ref(self):
-        resp = execute(self.manager, {"id": "r1", "action": "hover", "params": {}})
+    async def test_hover_missing_ref(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "hover", "params": {}}
+        )
         assert resp.success is False
 
-    def test_press_missing_key(self):
-        resp = execute(self.manager, {"id": "r1", "action": "press", "params": {}})
+    async def test_press_missing_key(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "press", "params": {}}
+        )
         assert resp.success is False
         assert "key" in resp.error.lower()
 
-    def test_text_missing_target(self):
-        resp = execute(self.manager, {"id": "r1", "action": "text", "params": {}})
+    async def test_text_missing_target(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "text", "params": {}})
         assert resp.success is False
 
-    def test_eval_missing_expression(self):
-        resp = execute(self.manager, {"id": "r1", "action": "eval", "params": {}})
+    async def test_eval_missing_expression(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "eval", "params": {}})
         assert resp.success is False
 
-    def test_wait_missing_params(self):
+    async def test_wait_missing_params(self):
         """wait with no params fails (param validation or no browser)."""
-        resp = execute(self.manager, {"id": "r1", "action": "wait", "params": {}})
+        resp = await execute(self.manager, {"id": "r1", "action": "wait", "params": {}})
         assert resp.success is False
 
-    def test_switch_missing_index(self):
-        resp = execute(self.manager, {"id": "r1", "action": "switch", "params": {}})
+    async def test_switch_missing_index(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "switch", "params": {}}
+        )
         assert resp.success is False
 
-    def test_pdf_missing_path(self):
-        resp = execute(self.manager, {"id": "r1", "action": "pdf", "params": {}})
+    async def test_pdf_missing_path(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "pdf", "params": {}})
         assert resp.success is False
         assert "path" in resp.error.lower()
 
@@ -116,34 +131,96 @@ class TestBrowserNotLaunched:
     def setup_method(self):
         self.manager = BrowserManager()
 
-    def test_snapshot_fails(self):
-        resp = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_snapshot_fails(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         assert resp.success is False
         assert "not launched" in resp.error.lower()
 
-    def test_url_fails(self):
-        resp = execute(self.manager, {"id": "r1", "action": "url", "params": {}})
+    async def test_url_fails(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "url", "params": {}})
         assert resp.success is False
 
-    def test_title_fails(self):
-        resp = execute(self.manager, {"id": "r1", "action": "title", "params": {}})
+    async def test_title_fails(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "title", "params": {}}
+        )
         assert resp.success is False
 
-    def test_tabs_fails(self):
-        resp = execute(self.manager, {"id": "r1", "action": "tabs", "params": {}})
+    async def test_tabs_fails(self):
+        resp = await execute(self.manager, {"id": "r1", "action": "tabs", "params": {}})
         assert resp.success is False
 
-    def test_scroll_fails(self):
-        resp = execute(
+    async def test_scroll_fails(self):
+        resp = await execute(
             self.manager,
             {"id": "r1", "action": "scroll", "params": {"direction": "down"}},
         )
         assert resp.success is False
 
-    def test_close_succeeds(self):
+    async def test_close_succeeds(self):
         """Close on non-running browser should succeed silently."""
-        resp = execute(self.manager, {"id": "r1", "action": "close", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "close", "params": {}}
+        )
         assert resp.success is True
+
+
+class _ClosedPage:
+    url: str = "about:blank"
+
+    def on(self, event: str, fn: object) -> None:
+        del event, fn
+
+    def remove_listener(self, event: str, fn: object) -> None:
+        del event, fn
+
+    async def evaluate(self, script: str, arg: object = None) -> object:
+        del script, arg
+        return None
+
+    async def goto(self, url: str, *, wait_until: str = "load") -> None:
+        del url, wait_until
+        raise RuntimeError("Target page, context or browser has been closed")
+
+
+class TestOpenFailure:
+    async def test_open_fails_loudly_when_browser_or_tab_has_been_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manager = BrowserManager()
+        closed_page = _ClosedPage()
+        launch_calls = 0
+        close_calls = 0
+
+        async def _launch(*, headless: bool = True) -> None:
+            nonlocal launch_calls
+            del headless
+            launch_calls += 1
+
+        async def _close() -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+        def _is_running(_self: BrowserManager) -> bool:
+            return True
+
+        monkeypatch.setattr(type(manager), "is_running", property(_is_running))
+        monkeypatch.setattr(
+            manager, "get_page", lambda: cast(Page, cast(object, closed_page))
+        )
+        monkeypatch.setattr(manager, "launch", _launch)
+        monkeypatch.setattr(manager, "close", _close)
+
+        resp = await execute(
+            manager,
+            {"id": "r1", "action": "open", "params": {"url": "https://example.com"}},
+        )
+        assert resp.success is False
+        assert "has been closed" in resp.error
+        assert launch_calls == 0
+        assert close_calls == 0
 
 
 class TestBrowserIntegration:
@@ -156,14 +233,14 @@ class TestBrowserIntegration:
     manager: BrowserManager = BrowserManager()
 
     @pytest.fixture(autouse=True)
-    def setup_browser(self):
+    async def setup_browser(self) -> AsyncIterator[None]:
         self.manager = BrowserManager()
         yield
-        self.manager.close()
+        await self.manager.close()
 
     @pytest.mark.integration
-    def test_open_and_navigate(self):
-        resp = execute(
+    async def test_open_and_navigate(self):
+        resp = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -178,8 +255,8 @@ class TestBrowserIntegration:
         assert resp.data.title != ""
 
     @pytest.mark.integration
-    def test_url_after_open(self):
-        _ = execute(
+    async def test_url_after_open(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -187,15 +264,15 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "url", "params": {}})
+        resp = await execute(self.manager, {"id": "r2", "action": "url", "params": {}})
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         assert resp.data.url is not None
         assert "example.com" in resp.data.url
 
     @pytest.mark.integration
-    def test_title_after_open(self):
-        _ = execute(
+    async def test_title_after_open(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -203,15 +280,17 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "title", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r2", "action": "title", "params": {}}
+        )
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         assert resp.data.title is not None
         assert "Example" in resp.data.title
 
     @pytest.mark.integration
-    def test_snapshot(self):
-        _ = execute(
+    async def test_snapshot(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -219,15 +298,17 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "snapshot", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r2", "action": "snapshot", "params": {}}
+        )
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         assert resp.data.snapshot is not None
         assert "[ref=e" in resp.data.snapshot
 
     @pytest.mark.integration
-    def test_snapshot_interactive(self):
-        _ = execute(
+    async def test_snapshot_interactive(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -235,7 +316,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {"id": "r2", "action": "snapshot", "params": {"interactive": True}},
         )
@@ -246,8 +327,8 @@ class TestBrowserIntegration:
         assert "link" in snapshot
 
     @pytest.mark.integration
-    def test_click_link(self):
-        _ = execute(
+    async def test_click_link(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -256,21 +337,21 @@ class TestBrowserIntegration:
             },
         )
         # Take snapshot to build refs
-        _ = execute(
+        _ = await execute(
             self.manager,
             {"id": "r2", "action": "snapshot", "params": {"interactive": True}},
         )
         # Find a link ref and click it
         entry = next(e for e in self.manager.refs._entries.values() if e.role == "link")
-        resp = execute(
+        resp = await execute(
             self.manager,
             {"id": "r3", "action": "click", "params": {"ref": f"@{entry.ref}"}},
         )
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_click_invalid_ref(self):
-        _ = execute(
+    async def test_click_invalid_ref(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -278,15 +359,15 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r2", "action": "click", "params": {"ref": "@e999"}}
         )
         assert resp.success is False
         assert "not found" in resp.error.lower()
 
     @pytest.mark.integration
-    def test_eval(self):
-        _ = execute(
+    async def test_eval(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -294,7 +375,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {"id": "r2", "action": "eval", "params": {"expression": "1 + 1"}},
         )
@@ -303,8 +384,8 @@ class TestBrowserIntegration:
         assert resp.data.result == 2
 
     @pytest.mark.integration
-    def test_eval_document_title(self):
-        _ = execute(
+    async def test_eval_document_title(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -312,7 +393,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {"id": "r2", "action": "eval", "params": {"expression": "document.title"}},
         )
@@ -322,8 +403,8 @@ class TestBrowserIntegration:
         assert "Example" in resp.data.result
 
     @pytest.mark.integration
-    def test_screenshot_base64(self):
-        _ = execute(
+    async def test_screenshot_base64(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -331,15 +412,17 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "screenshot", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r2", "action": "screenshot", "params": {}}
+        )
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         assert resp.data.base64 is not None
         assert len(resp.data.base64) > 100
 
     @pytest.mark.integration
-    def test_screenshot_to_file(self, tmp_path: Path):
-        _ = execute(
+    async def test_screenshot_to_file(self, tmp_path: Path):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -348,7 +431,7 @@ class TestBrowserIntegration:
             },
         )
         path = str(tmp_path / "test.png")
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r2", "action": "screenshot", "params": {"path": path}}
         )
         assert resp.success is True
@@ -358,8 +441,8 @@ class TestBrowserIntegration:
         assert os.path.getsize(path) > 100
 
     @pytest.mark.integration
-    def test_scroll(self):
-        _ = execute(
+    async def test_scroll(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -367,7 +450,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -377,7 +460,7 @@ class TestBrowserIntegration:
         )
         assert resp.success is True
         # The X axis is a distinct branch in the handler (scrollBy(dx, 0)).
-        right = execute(
+        right = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -386,7 +469,7 @@ class TestBrowserIntegration:
             },
         )
         assert right.success is True
-        left = execute(
+        left = await execute(
             self.manager,
             {
                 "id": "r4",
@@ -397,8 +480,8 @@ class TestBrowserIntegration:
         assert left.success is True
 
     @pytest.mark.integration
-    def test_wait_ms(self):
-        _ = execute(
+    async def test_wait_ms(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -406,14 +489,14 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r2", "action": "wait", "params": {"ms": 100}}
         )
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_back_forward_history(self):
-        _ = execute(
+    async def test_back_forward_history(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -421,7 +504,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        _ = execute(
+        _ = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -433,21 +516,23 @@ class TestBrowserIntegration:
             },
         )
         # Go back
-        resp = execute(self.manager, {"id": "r3", "action": "back", "params": {}})
+        resp = await execute(self.manager, {"id": "r3", "action": "back", "params": {}})
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         assert resp.data.url is not None
         assert "example.com" in resp.data.url
         # Go forward
-        resp = execute(self.manager, {"id": "r4", "action": "forward", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r4", "action": "forward", "params": {}}
+        )
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         assert resp.data.url is not None
         assert "iana.org" in resp.data.url
 
     @pytest.mark.integration
-    def test_back_at_start(self):
-        _ = execute(
+    async def test_back_at_start(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -455,13 +540,13 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "back", "params": {}})
+        resp = await execute(self.manager, {"id": "r2", "action": "back", "params": {}})
         assert resp.success is False
         assert "no previous" in resp.error.lower()
 
     @pytest.mark.integration
-    def test_reload(self):
-        _ = execute(
+    async def test_reload(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -469,12 +554,14 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "reload", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r2", "action": "reload", "params": {}}
+        )
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_tabs(self):
-        _ = execute(
+    async def test_tabs(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -482,7 +569,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "tabs", "params": {}})
+        resp = await execute(self.manager, {"id": "r2", "action": "tabs", "params": {}})
         assert isinstance(resp, OkResponse)
         assert resp.data is not None
         tabs = resp.data.tabs
@@ -491,8 +578,8 @@ class TestBrowserIntegration:
         assert tabs[0]["active"] is True
 
     @pytest.mark.integration
-    def test_cookies_list(self):
-        _ = execute(
+    async def test_cookies_list(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -500,7 +587,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r2", "action": "cookies", "params": {"op": "list"}}
         )
         assert isinstance(resp, OkResponse)
@@ -508,8 +595,8 @@ class TestBrowserIntegration:
         assert resp.data.cookies is not None
 
     @pytest.mark.integration
-    def test_close(self):
-        _ = execute(
+    async def test_close(self):
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -517,14 +604,16 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r2", "action": "close", "params": {}})
+        resp = await execute(
+            self.manager, {"id": "r2", "action": "close", "params": {}}
+        )
         assert resp.success is True
         assert self.manager.is_running is False
 
     @pytest.mark.integration
-    def test_reopen_after_close(self):
+    async def test_reopen_after_close(self):
         """Test that browser can be relaunched after close."""
-        _ = execute(
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -532,8 +621,8 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        _ = execute(self.manager, {"id": "r2", "action": "close", "params": {}})
-        resp = execute(
+        _ = await execute(self.manager, {"id": "r2", "action": "close", "params": {}})
+        resp = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -544,9 +633,9 @@ class TestBrowserIntegration:
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_history_resets_after_close(self):
+    async def test_history_resets_after_close(self):
         """After close + reopen, back should fail (history cleared)."""
-        _ = execute(
+        _ = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -554,8 +643,8 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        _ = execute(self.manager, {"id": "r2", "action": "close", "params": {}})
-        _ = execute(
+        _ = await execute(self.manager, {"id": "r2", "action": "close", "params": {}})
+        _ = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -563,7 +652,7 @@ class TestBrowserIntegration:
                 "params": {"url": "https://example.com", "headless": True},
             },
         )
-        resp = execute(self.manager, {"id": "r4", "action": "back", "params": {}})
+        resp = await execute(self.manager, {"id": "r4", "action": "back", "params": {}})
         assert resp.success is False
 
 
@@ -573,9 +662,9 @@ class TestFixtureIntegration:
     manager: BrowserManager = BrowserManager()
 
     @pytest.fixture(autouse=True)
-    def setup_browser(self):
+    async def setup_browser(self) -> AsyncIterator[None]:
         self.manager = BrowserManager()
-        _ = execute(
+        _ = await execute(
             self.manager,
             {
                 "id": "r0",
@@ -584,16 +673,18 @@ class TestFixtureIntegration:
             },
         )
         yield
-        self.manager.close()
+        await self.manager.close()
 
     @pytest.mark.integration
-    def test_fill(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_fill(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         # Find the textbox ref
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "textbox"
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -603,7 +694,7 @@ class TestFixtureIntegration:
         )
         assert resp.success is True
         # Verify value was set
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -616,12 +707,14 @@ class TestFixtureIntegration:
         assert resp.data.result == "Alice"
 
     @pytest.mark.integration
-    def test_type(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_type(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "textbox"
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -632,12 +725,14 @@ class TestFixtureIntegration:
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_select(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_select(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "combobox"
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -646,7 +741,7 @@ class TestFixtureIntegration:
             },
         )
         assert resp.success is True
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -659,18 +754,20 @@ class TestFixtureIntegration:
         assert resp.data.result == "blue"
 
     @pytest.mark.integration
-    def test_check_toggle(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_check_toggle(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "checkbox"
         )
         ref = f"@{entry.ref}"
         # Check
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r2", "action": "check", "params": {"ref": ref}}
         )
         assert resp.success is True
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -682,11 +779,11 @@ class TestFixtureIntegration:
         assert resp.data is not None
         assert resp.data.result is True
         # Uncheck
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r4", "action": "check", "params": {"ref": ref}}
         )
         assert resp.success is True
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r5",
@@ -699,12 +796,14 @@ class TestFixtureIntegration:
         assert resp.data.result is False
 
     @pytest.mark.integration
-    def test_hover(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_hover(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "button"
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -715,13 +814,15 @@ class TestFixtureIntegration:
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_click_button(self):
+    async def test_click_button(self):
         """Click a non-link button and verify side effect."""
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "button"
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -730,7 +831,7 @@ class TestFixtureIntegration:
             },
         )
         assert resp.success is True
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r3",
@@ -745,28 +846,32 @@ class TestFixtureIntegration:
         assert resp.data.result == "clicked"
 
     @pytest.mark.integration
-    def test_press(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_press(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "textbox"
         )
         # Focus the textbox first
-        _ = execute(
+        _ = await execute(
             self.manager,
             {"id": "r2", "action": "click", "params": {"ref": f"@{entry.ref}"}},
         )
-        resp = execute(
+        resp = await execute(
             self.manager, {"id": "r3", "action": "press", "params": {"key": "Tab"}}
         )
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_text_by_ref(self):
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+    async def test_text_by_ref(self):
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "heading"
         )
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -780,8 +885,8 @@ class TestFixtureIntegration:
         assert "Test Page" in resp.data.text
 
     @pytest.mark.integration
-    def test_text_by_selector(self):
-        resp = execute(
+    async def test_text_by_selector(self):
+        resp = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -794,10 +899,10 @@ class TestFixtureIntegration:
         assert resp.data.text == "ready"
 
     @pytest.mark.integration
-    def test_cookies_export_import(self, tmp_path: Path):
+    async def test_cookies_export_import(self, tmp_path: Path):
         cookie_file = str(tmp_path / "cookies.json")
         # Export
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -808,7 +913,7 @@ class TestFixtureIntegration:
         assert resp.success is True
         assert os.path.exists(cookie_file)
         # Import
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -819,8 +924,8 @@ class TestFixtureIntegration:
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_snapshot_scoped(self):
-        resp = execute(
+    async def test_snapshot_scoped(self):
+        resp = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -836,8 +941,8 @@ class TestFixtureIntegration:
         assert "Test Page" not in resp.data.snapshot
 
     @pytest.mark.integration
-    def test_wait_selector(self):
-        resp = execute(
+    async def test_wait_selector(self):
+        resp = await execute(
             self.manager,
             {
                 "id": "r1",
@@ -848,13 +953,15 @@ class TestFixtureIntegration:
         assert resp.success is True
 
     @pytest.mark.integration
-    def test_forward_at_end(self):
-        resp = execute(self.manager, {"id": "r1", "action": "forward", "params": {}})
+    async def test_forward_at_end(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "forward", "params": {}}
+        )
         assert resp.success is False
         assert "no next" in resp.error.lower()
 
     @pytest.mark.integration
-    def test_click_waits_for_delayed_banner_dismissal(self):
+    async def test_click_waits_for_delayed_banner_dismissal(self):
         html = (
             "data:text/html,"
             "<div id='banner'>"
@@ -865,7 +972,7 @@ class TestFixtureIntegration:
             "</div>"
             "<main><h1>Article</h1></main>"
         )
-        open_resp = execute(
+        open_resp = await execute(
             self.manager,
             {"id": "r1", "action": "open", "params": {"url": html, "headless": True}},
         )
@@ -879,7 +986,7 @@ class TestFixtureIntegration:
             for e in self.manager.refs._entries.values()
             if e.role == "button" and e.name == "Accept All"
         )
-        click_resp = execute(
+        click_resp = await execute(
             self.manager,
             {"id": "r2", "action": "click", "params": {"ref": f"@{btn.ref}"}},
         )
@@ -895,7 +1002,7 @@ class TestFixtureIntegration:
         assert "Article" in full_after
 
     @pytest.mark.integration
-    def test_click_navigation_returns_full_snapshot(self):
+    async def test_click_navigation_returns_full_snapshot(self):
         import http.server
         import threading
         from typing import override
@@ -921,7 +1028,7 @@ class TestFixtureIntegration:
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            _ = execute(
+            _ = await execute(
                 self.manager,
                 {
                     "id": "r1",
@@ -935,7 +1042,7 @@ class TestFixtureIntegration:
             link = next(
                 e for e in self.manager.refs._entries.values() if e.role == "link"
             )
-            click_resp = execute(
+            click_resp = await execute(
                 self.manager,
                 {"id": "r2", "action": "click", "params": {"ref": f"@{link.ref}"}},
             )
@@ -949,16 +1056,16 @@ class TestFixtureIntegration:
             srv.server_close()
 
     @pytest.mark.integration
-    def test_noop_click_returns_unchanged_with_path(self):
+    async def test_noop_click_returns_unchanged_with_path(self):
         html = "data:text/html,<button type='button'>Noop</button>"
-        _ = execute(
+        _ = await execute(
             self.manager,
             {"id": "r1", "action": "open", "params": {"url": html, "headless": True}},
         )
         btn = next(e for e in self.manager.refs._entries.values() if e.role == "button")
         # First click moves focus ([active]) onto the button;
         # second click is a true no-op.
-        first_click = execute(
+        first_click = await execute(
             self.manager,
             {"id": "r2", "action": "click", "params": {"ref": f"@{btn.ref}"}},
         )
@@ -967,7 +1074,7 @@ class TestFixtureIntegration:
         baseline_path = first_click.data.snapshot_path
         assert baseline_path is not None
 
-        second_click = execute(
+        second_click = await execute(
             self.manager,
             {"id": "r3", "action": "click", "params": {"ref": f"@{btn.ref}"}},
         )
@@ -980,15 +1087,17 @@ class TestFixtureIntegration:
         assert os.path.exists(baseline_path)
 
     @pytest.mark.integration
-    def test_type_returns_diff_quickly(self):
+    async def test_type_returns_diff_quickly(self):
         import time
 
-        _ = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
+        _ = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
         entry = next(
             e for e in self.manager.refs._entries.values() if e.role == "textbox"
         )
         t0 = time.monotonic()
-        resp = execute(
+        resp = await execute(
             self.manager,
             {
                 "id": "r2",
@@ -1004,8 +1113,8 @@ class TestFixtureIntegration:
         assert "Bob" in resp.data.snapshot_diff
 
     @pytest.mark.integration
-    def test_eval_does_not_return_snapshot(self):
-        resp = execute(
+    async def test_eval_does_not_return_snapshot(self):
+        resp = await execute(
             self.manager,
             {"id": "r1", "action": "eval", "params": {"expression": "1 + 1"}},
         )
@@ -1018,9 +1127,13 @@ class TestFixtureIntegration:
         assert resp.data.snapshot_path is None
 
     @pytest.mark.integration
-    def test_explicit_snapshot_always_returns_full(self):
-        first = execute(self.manager, {"id": "r1", "action": "snapshot", "params": {}})
-        second = execute(self.manager, {"id": "r2", "action": "snapshot", "params": {}})
+    async def test_explicit_snapshot_always_returns_full(self):
+        first = await execute(
+            self.manager, {"id": "r1", "action": "snapshot", "params": {}}
+        )
+        second = await execute(
+            self.manager, {"id": "r2", "action": "snapshot", "params": {}}
+        )
         assert isinstance(first, OkResponse) and isinstance(second, OkResponse)
         assert second.data is not None
         assert second.data.snapshot is not None
@@ -1028,8 +1141,8 @@ class TestFixtureIntegration:
         assert second.data.snapshot_diff is None
 
     @pytest.mark.integration
-    def test_close_cleans_up_snapshot_temp_dir(self):
-        snap_resp = execute(
+    async def test_close_cleans_up_snapshot_temp_dir(self):
+        snap_resp = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
         assert isinstance(snap_resp, OkResponse)
@@ -1038,7 +1151,7 @@ class TestFixtureIntegration:
         assert snap_path is not None
         assert os.path.exists(snap_path)
 
-        close_resp = execute(
+        close_resp = await execute(
             self.manager, {"id": "r2", "action": "close", "params": {}}
         )
         assert close_resp.success is True

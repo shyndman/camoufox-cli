@@ -6,11 +6,12 @@ import base64
 import io
 import json
 import logging
+from collections.abc import Awaitable
 from typing import cast
 
 from humantyping import HumanTyper
 from playwright._impl._api_structures import SetCookieParam
-from playwright.sync_api import Locator, Page
+from playwright.async_api import Locator, Page
 from pydantic import JsonValue, ValidationError
 
 from .browser import BrowserManager
@@ -120,7 +121,7 @@ _OBSERVED_ACTIONS = frozenset(
 )
 
 
-def execute(
+async def execute(
     manager: BrowserManager, raw: dict[str, object], headless: bool | None = None
 ) -> Response:
     """Validate a raw command, dispatch it, and return a response.
@@ -145,14 +146,14 @@ def execute(
 
     try:
         if command.action in _OBSERVED_ACTIONS:
-            return _execute_observed(manager, command)
-        return _dispatch(manager, command)
+            return await _execute_observed(manager, command)
+        return await _dispatch(manager, command)
     except Exception as e:
         logger.exception("Command %s (%s) failed", command.action, command.id)
         return error_response(command.id, str(e))
 
 
-def _execute_observed(manager: BrowserManager, command: Command) -> Response:
+async def _execute_observed(manager: BrowserManager, command: Command) -> Response:
     """Run an action with post-action settling and snapshot diffing/capture."""
     logger.info("Executing observed command %s (%s)", command.action, command.id)
     page_before: Page | None = manager.get_page() if manager.is_running else None
@@ -164,11 +165,11 @@ def _execute_observed(manager: BrowserManager, command: Command) -> Response:
     armed_page: Page | None = None
     if page_before is not None:
         observer = PageObserver(manager.settle_config)
-        observer.arm(page_before)
+        await observer.arm(page_before)
         armed_page = page_before
 
     try:
-        response = _dispatch(manager, command)
+        response = await _dispatch(manager, command)
         if not isinstance(response, OkResponse) or not manager.is_running:
             return response
 
@@ -177,16 +178,16 @@ def _execute_observed(manager: BrowserManager, command: Command) -> Response:
 
         if observer is None or page_after is not page_before:
             if observer is not None and armed_page is not None:
-                observer.disarm(armed_page)
+                await observer.disarm(armed_page)
             observer = PageObserver(manager.settle_config)
-            observer.arm(page_after)
+            await observer.arm(page_after)
             armed_page = page_after
             baseline: PageSnapshotState | None = None
         else:
             baseline = before_state
 
-        _ = observer.wait_until_settled(page_after)
-        _sync_post_settle_metadata(
+        _ = await observer.wait_until_settled(page_after)
+        await _sync_post_settle_metadata(
             manager,
             command,
             response,
@@ -194,17 +195,17 @@ def _execute_observed(manager: BrowserManager, command: Command) -> Response:
             same_page=page_after is page_before,
             url_after_dispatch=url_after_dispatch,
         )
-        outcome = manager.snapshots.capture_after_action(
+        outcome = await manager.snapshots.capture_after_action(
             page_after, manager.refs, baseline
         )
         _attach_snapshot_outcome(response, outcome)
         return response
     finally:
         if observer is not None and armed_page is not None:
-            observer.disarm(armed_page)
+            await observer.disarm(armed_page)
 
 
-def _sync_post_settle_metadata(
+async def _sync_post_settle_metadata(
     manager: BrowserManager,
     command: Command,
     response: OkResponse,
@@ -224,7 +225,7 @@ def _sync_post_settle_metadata(
         if response.data is None:
             response.data = ResponseData()
         response.data.url = page_after.url
-        response.data.title = page_after.title()
+        response.data.title = await page_after.title()
 
 
 def _attach_snapshot_outcome(response: OkResponse, outcome: SnapshotOutcome) -> None:
@@ -246,61 +247,68 @@ def _format_validation_error(e: ValidationError) -> str:
     return f"Invalid command ({loc}): {err['msg']}"
 
 
-def _dispatch(manager: BrowserManager, command: Command) -> Response:
-    cmd_id = command.id
-    match command:
+def _select_handler(mgr: BrowserManager, cmd: Command) -> Awaitable[Response] | None:
+    match cmd:
         case OpenCommand():
-            return _cmd_open(manager, cmd_id, command.params)
+            return _cmd_open(mgr, cmd.id, cmd.params)
         case BackCommand():
-            return _cmd_back(manager, cmd_id)
+            return _cmd_back(mgr, cmd.id)
         case ForwardCommand():
-            return _cmd_forward(manager, cmd_id)
+            return _cmd_forward(mgr, cmd.id)
         case ReloadCommand():
-            return _cmd_reload(manager, cmd_id)
+            return _cmd_reload(mgr, cmd.id)
         case UrlCommand():
-            return _cmd_url(manager, cmd_id)
+            return _cmd_url(mgr, cmd.id)
         case TitleCommand():
-            return _cmd_title(manager, cmd_id)
+            return _cmd_title(mgr, cmd.id)
         case CloseCommand():
-            return _cmd_close(manager, cmd_id)
+            return _cmd_close(mgr, cmd.id)
         case SnapshotCommand():
-            return _cmd_snapshot(manager, cmd_id, command.params)
+            return _cmd_snapshot(mgr, cmd.id, cmd.params)
         case ClickCommand():
-            return _cmd_click(manager, cmd_id, command.params)
+            return _cmd_click(mgr, cmd.id, cmd.params)
         case FillCommand():
-            return _cmd_fill(manager, cmd_id, command.params)
+            return _cmd_fill(mgr, cmd.id, cmd.params)
         case TypeCommand():
-            return _cmd_type(manager, cmd_id, command.params)
+            return _cmd_type(mgr, cmd.id, cmd.params)
         case SelectCommand():
-            return _cmd_select(manager, cmd_id, command.params)
+            return _cmd_select(mgr, cmd.id, cmd.params)
         case CheckCommand():
-            return _cmd_check(manager, cmd_id, command.params)
+            return _cmd_check(mgr, cmd.id, cmd.params)
         case HoverCommand():
-            return _cmd_hover(manager, cmd_id, command.params)
+            return _cmd_hover(mgr, cmd.id, cmd.params)
         case PressCommand():
-            return _cmd_press(manager, cmd_id, command.params)
+            return _cmd_press(mgr, cmd.id, cmd.params)
         case TextCommand():
-            return _cmd_text(manager, cmd_id, command.params)
+            return _cmd_text(mgr, cmd.id, cmd.params)
         case EvalCommand():
-            return _cmd_eval(manager, cmd_id, command.params)
+            return _cmd_eval(mgr, cmd.id, cmd.params)
         case ScreenshotCommand():
-            return _cmd_screenshot(manager, cmd_id, command.params)
+            return _cmd_screenshot(mgr, cmd.id, cmd.params)
         case PdfCommand():
-            return _cmd_pdf(manager, cmd_id, command.params)
+            return _cmd_pdf(mgr, cmd.id, cmd.params)
         case ScrollCommand():
-            return _cmd_scroll(manager, cmd_id, command.params)
+            return _cmd_scroll(mgr, cmd.id, cmd.params)
         case WaitCommand():
-            return _cmd_wait(manager, cmd_id, command.params)
+            return _cmd_wait(mgr, cmd.id, cmd.params)
         case TabsCommand():
-            return _cmd_tabs(manager, cmd_id)
+            return _cmd_tabs(mgr, cmd.id)
         case SwitchCommand():
-            return _cmd_switch(manager, cmd_id, command.params)
+            return _cmd_switch(mgr, cmd.id, cmd.params)
         case CloseTabCommand():
-            return _cmd_close_tab(manager, cmd_id)
+            return _cmd_close_tab(mgr, cmd.id)
         case CookiesCommand():
-            return _cmd_cookies(manager, cmd_id, command.params)
+            return _cmd_cookies(mgr, cmd.id, cmd.params)
         case _:
-            return error_response(command.id, f"Unknown action: {command.action}")
+            return None
+
+
+async def _dispatch(manager: BrowserManager, command: Command) -> Response:
+    call = _select_handler(manager, command)
+    if call is None:
+        return error_response(command.id, f"Unknown action: {command.action}")
+
+    return await call
 
 
 # ---------------------------------------------------------------------------
@@ -324,63 +332,55 @@ def _resolve_ref(manager: BrowserManager, ref_str: str) -> Locator:
 # ---------------------------------------------------------------------------
 
 
-def _cmd_open(manager: BrowserManager, cmd_id: str, params: OpenParams) -> Response:
+async def _cmd_open(
+    manager: BrowserManager, cmd_id: str, params: OpenParams
+) -> Response:
     url = params.url
     if not url:
         return error_response(cmd_id, "Missing 'url' parameter")
 
     if not manager.is_running:
-        manager.launch(headless=params.headless)
+        await manager.launch(headless=params.headless)
 
-    try:
-        page = manager.get_page()
-        _ = page.goto(url, wait_until="domcontentloaded")
-    except Exception as e:
-        if "has been closed" in str(e):
-            # Browser crashed or was closed externally — relaunch
-            manager.close()
-            manager.launch(headless=params.headless)
-            page = manager.get_page()
-            _ = page.goto(url, wait_until="domcontentloaded")
-        else:
-            raise
+    page = manager.get_page()
+    _ = await page.goto(url, wait_until="domcontentloaded")
 
     manager.push_history(page.url)
-    return ok_response(cmd_id, {"url": page.url, "title": page.title()})
+    return ok_response(cmd_id, {"url": page.url, "title": await page.title()})
 
 
-def _cmd_back(manager: BrowserManager, cmd_id: str) -> Response:
-    url = manager.go_back()
+async def _cmd_back(manager: BrowserManager, cmd_id: str) -> Response:
+    url = await manager.go_back()
     if url is None:
         return error_response(cmd_id, "No previous page in history")
     page = manager.get_page()
-    return ok_response(cmd_id, {"url": page.url, "title": page.title()})
+    return ok_response(cmd_id, {"url": page.url, "title": await page.title()})
 
 
-def _cmd_forward(manager: BrowserManager, cmd_id: str) -> Response:
-    url = manager.go_forward()
+async def _cmd_forward(manager: BrowserManager, cmd_id: str) -> Response:
+    url = await manager.go_forward()
     if url is None:
         return error_response(cmd_id, "No next page in history")
     page = manager.get_page()
-    return ok_response(cmd_id, {"url": page.url, "title": page.title()})
+    return ok_response(cmd_id, {"url": page.url, "title": await page.title()})
 
 
-def _cmd_reload(manager: BrowserManager, cmd_id: str) -> Response:
+async def _cmd_reload(manager: BrowserManager, cmd_id: str) -> Response:
     page = manager.get_page()
-    _ = page.goto(page.url, wait_until="domcontentloaded")
+    _ = await page.goto(page.url, wait_until="domcontentloaded")
     return ok_response(cmd_id)
 
 
-def _cmd_url(manager: BrowserManager, cmd_id: str) -> Response:
+async def _cmd_url(manager: BrowserManager, cmd_id: str) -> Response:
     return ok_response(cmd_id, {"url": manager.get_page().url})
 
 
-def _cmd_title(manager: BrowserManager, cmd_id: str) -> Response:
-    return ok_response(cmd_id, {"title": manager.get_page().title()})
+async def _cmd_title(manager: BrowserManager, cmd_id: str) -> Response:
+    return ok_response(cmd_id, {"title": await manager.get_page().title()})
 
 
-def _cmd_close(manager: BrowserManager, cmd_id: str) -> Response:
-    manager.close()
+async def _cmd_close(manager: BrowserManager, cmd_id: str) -> Response:
+    await manager.close()
     return ok_response(cmd_id, {"closed": True})
 
 
@@ -389,11 +389,11 @@ def _cmd_close(manager: BrowserManager, cmd_id: str) -> Response:
 # ---------------------------------------------------------------------------
 
 
-def _cmd_snapshot(
+async def _cmd_snapshot(
     manager: BrowserManager, cmd_id: str, params: SnapshotParams
 ) -> Response:
     page = manager.get_page()
-    outcome = manager.snapshots.capture_explicit(
+    outcome = await manager.snapshots.capture_explicit(
         page,
         manager.refs,
         selector=params.selector,
@@ -410,7 +410,9 @@ def _cmd_snapshot(
 # ---------------------------------------------------------------------------
 
 
-def _cmd_click(manager: BrowserManager, cmd_id: str, params: RefParams) -> Response:
+async def _cmd_click(
+    manager: BrowserManager, cmd_id: str, params: RefParams
+) -> Response:
     if not params.ref:
         return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(manager, params.ref)
@@ -425,15 +427,15 @@ def _cmd_click(manager: BrowserManager, cmd_id: str, params: RefParams) -> Respo
     # target="_blank" clicks, so those are navigated explicitly via page.goto().
     blank_href = cast(
         "str | None",
-        locator.evaluate(
+        await locator.evaluate(
             "el => { const a = el.closest('a'); "
             + "return a && a.target === '_blank' ? a.href : null; }"
         ),
     )
     if blank_href:
-        _ = page.goto(blank_href, wait_until="domcontentloaded")
+        _ = await page.goto(blank_href, wait_until="domcontentloaded")
     else:
-        locator.click(force=True)
+        await locator.click(force=True)
 
     url_after = page.url
     if url_after != url_before:
@@ -441,59 +443,71 @@ def _cmd_click(manager: BrowserManager, cmd_id: str, params: RefParams) -> Respo
     return ok_response(cmd_id)
 
 
-def _cmd_fill(manager: BrowserManager, cmd_id: str, params: RefTextParams) -> Response:
+async def _cmd_fill(
+    manager: BrowserManager, cmd_id: str, params: RefTextParams
+) -> Response:
     if not params.ref:
         return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(manager, params.ref)
     if not params.humanize:
-        locator.fill(params.text)
+        await locator.fill(params.text)
     else:
-        locator.fill("")  # clear first — matches fill's clear-then-type contract
+        await locator.fill("")  # clear first — matches fill's clear-then-type contract
         if params.text:
-            HumanTyper(wpm=params.wpm).type_playwright_sync(locator, params.text)
+            await HumanTyper(wpm=params.wpm).type(locator, params.text)
     return ok_response(cmd_id)
 
 
-def _cmd_type(manager: BrowserManager, cmd_id: str, params: RefTextParams) -> Response:
+async def _cmd_type(
+    manager: BrowserManager, cmd_id: str, params: RefTextParams
+) -> Response:
     if not params.ref:
         return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(manager, params.ref)
     if not params.humanize:
-        locator.press_sequentially(params.text)
+        await locator.press_sequentially(params.text)
     elif params.text:
-        HumanTyper(wpm=params.wpm).type_playwright_sync(locator, params.text)
+        await HumanTyper(wpm=params.wpm).type(locator, params.text)
     return ok_response(cmd_id)
 
 
-def _cmd_select(manager: BrowserManager, cmd_id: str, params: SelectParams) -> Response:
+async def _cmd_select(
+    manager: BrowserManager, cmd_id: str, params: SelectParams
+) -> Response:
     if not params.ref:
         return error_response(cmd_id, "Missing 'ref' parameter")
-    _ = _resolve_ref(manager, params.ref).select_option(label=params.value)
+    _ = await _resolve_ref(manager, params.ref).select_option(label=params.value)
     return ok_response(cmd_id)
 
 
-def _cmd_check(manager: BrowserManager, cmd_id: str, params: RefParams) -> Response:
+async def _cmd_check(
+    manager: BrowserManager, cmd_id: str, params: RefParams
+) -> Response:
     if not params.ref:
         return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(manager, params.ref)
-    if locator.is_checked():
-        locator.uncheck(force=True)
+    if await locator.is_checked():
+        await locator.uncheck(force=True)
     else:
-        locator.check(force=True)
+        await locator.check(force=True)
     return ok_response(cmd_id)
 
 
-def _cmd_hover(manager: BrowserManager, cmd_id: str, params: RefParams) -> Response:
+async def _cmd_hover(
+    manager: BrowserManager, cmd_id: str, params: RefParams
+) -> Response:
     if not params.ref:
         return error_response(cmd_id, "Missing 'ref' parameter")
-    _resolve_ref(manager, params.ref).hover(force=True)
+    await _resolve_ref(manager, params.ref).hover(force=True)
     return ok_response(cmd_id)
 
 
-def _cmd_press(manager: BrowserManager, cmd_id: str, params: PressParams) -> Response:
+async def _cmd_press(
+    manager: BrowserManager, cmd_id: str, params: PressParams
+) -> Response:
     if not params.key:
         return error_response(cmd_id, "Missing 'key' parameter")
-    manager.get_page().keyboard.press(params.key)
+    await manager.get_page().keyboard.press(params.key)
     return ok_response(cmd_id)
 
 
@@ -502,45 +516,51 @@ def _cmd_press(manager: BrowserManager, cmd_id: str, params: PressParams) -> Res
 # ---------------------------------------------------------------------------
 
 
-def _cmd_text(manager: BrowserManager, cmd_id: str, params: TextParams) -> Response:
+async def _cmd_text(
+    manager: BrowserManager, cmd_id: str, params: TextParams
+) -> Response:
     target = params.target
     if not target:
         return error_response(cmd_id, "Missing 'target' parameter")
 
     if target.startswith("@"):
-        text = _resolve_ref(manager, target).text_content() or ""
+        text = await _resolve_ref(manager, target).text_content() or ""
     else:
-        text = manager.get_page().locator(target).text_content() or ""
+        text = await manager.get_page().locator(target).text_content() or ""
 
     return ok_response(cmd_id, {"text": text})
 
 
-def _cmd_eval(manager: BrowserManager, cmd_id: str, params: EvalParams) -> Response:
+async def _cmd_eval(
+    manager: BrowserManager, cmd_id: str, params: EvalParams
+) -> Response:
     if not params.expression:
         return error_response(cmd_id, "Missing 'expression' parameter")
-    result = cast("JsonValue", manager.get_page().evaluate(params.expression))
+    result = cast("JsonValue", await manager.get_page().evaluate(params.expression))
     return ok_response(cmd_id, {"result": result})
 
 
-def _cmd_screenshot(
+async def _cmd_screenshot(
     manager: BrowserManager, cmd_id: str, params: ScreenshotParams
 ) -> Response:
     page = manager.get_page()
     if params.path:
-        _ = page.screenshot(path=params.path, full_page=params.full_page)
+        _ = await page.screenshot(path=params.path, full_page=params.full_page)
         return ok_response(cmd_id, {"path": params.path})
     else:
-        buf = page.screenshot(full_page=params.full_page)
+        buf = await page.screenshot(full_page=params.full_page)
         b64 = base64.b64encode(buf).decode("ascii")
         return ok_response(cmd_id, {"base64": b64})
 
 
-def _cmd_pdf(manager: BrowserManager, cmd_id: str, params: PathParams) -> Response:
+async def _cmd_pdf(
+    manager: BrowserManager, cmd_id: str, params: PathParams
+) -> Response:
     if not params.path:
         return error_response(cmd_id, "Missing 'path' parameter")
 
     page = manager.get_page()
-    buf = page.screenshot(full_page=True)
+    buf = await page.screenshot(full_page=True)
 
     from PIL import Image
 
@@ -557,28 +577,32 @@ def _cmd_pdf(manager: BrowserManager, cmd_id: str, params: PathParams) -> Respon
 # ---------------------------------------------------------------------------
 
 
-def _cmd_scroll(manager: BrowserManager, cmd_id: str, params: ScrollParams) -> Response:
+async def _cmd_scroll(
+    manager: BrowserManager, cmd_id: str, params: ScrollParams
+) -> Response:
     d = params.direction
     if d in (ScrollDirection.up, ScrollDirection.down):
         delta = -params.amount if d == ScrollDirection.up else params.amount
-        manager.get_page().evaluate(f"window.scrollBy(0, {delta})")
+        await manager.get_page().evaluate(f"window.scrollBy(0, {delta})")
     else:
         delta = -params.amount if d == ScrollDirection.left else params.amount
-        manager.get_page().evaluate(f"window.scrollBy({delta}, 0)")
+        await manager.get_page().evaluate(f"window.scrollBy({delta}, 0)")
     return ok_response(cmd_id)
 
 
-def _cmd_wait(manager: BrowserManager, cmd_id: str, params: WaitParams) -> Response:
+async def _cmd_wait(
+    manager: BrowserManager, cmd_id: str, params: WaitParams
+) -> Response:
     page = manager.get_page()
 
     if params.ms is not None:
-        page.wait_for_timeout(params.ms)
+        await page.wait_for_timeout(params.ms)
     elif params.ref:
-        _ = _resolve_ref(manager, params.ref).wait_for()
+        _ = await _resolve_ref(manager, params.ref).wait_for()
     elif params.selector:
-        _ = page.wait_for_selector(params.selector)
+        _ = await page.wait_for_selector(params.selector)
     elif params.url:
-        page.wait_for_url(params.url)
+        await page.wait_for_url(params.url)
     else:
         return error_response(
             cmd_id, "wait requires ms, ref, selector, or url parameter"
@@ -592,18 +616,20 @@ def _cmd_wait(manager: BrowserManager, cmd_id: str, params: WaitParams) -> Respo
 # ---------------------------------------------------------------------------
 
 
-def _cmd_tabs(manager: BrowserManager, cmd_id: str) -> Response:
-    return ok_response(cmd_id, {"tabs": manager.get_tabs()})
+async def _cmd_tabs(manager: BrowserManager, cmd_id: str) -> Response:
+    return ok_response(cmd_id, {"tabs": await manager.get_tabs()})
 
 
-def _cmd_switch(manager: BrowserManager, cmd_id: str, params: SwitchParams) -> Response:
-    _ = manager.switch_to_tab(params.index)
-    return ok_response(cmd_id, {"tabs": manager.get_tabs()})
+async def _cmd_switch(
+    manager: BrowserManager, cmd_id: str, params: SwitchParams
+) -> Response:
+    _ = await manager.switch_to_tab(params.index)
+    return ok_response(cmd_id, {"tabs": await manager.get_tabs()})
 
 
-def _cmd_close_tab(manager: BrowserManager, cmd_id: str) -> Response:
-    manager.close_current_tab()
-    return ok_response(cmd_id, {"tabs": manager.get_tabs()})
+async def _cmd_close_tab(manager: BrowserManager, cmd_id: str) -> Response:
+    await manager.close_current_tab()
+    return ok_response(cmd_id, {"tabs": await manager.get_tabs()})
 
 
 # ---------------------------------------------------------------------------
@@ -611,20 +637,20 @@ def _cmd_close_tab(manager: BrowserManager, cmd_id: str) -> Response:
 # ---------------------------------------------------------------------------
 
 
-def _cmd_cookies(
+async def _cmd_cookies(
     manager: BrowserManager, cmd_id: str, params: CookiesParams
 ) -> Response:
     ctx = manager.get_context()
     op = params.op
 
     if op == "list":
-        cookies = ctx.cookies()
+        cookies = await ctx.cookies()
         return ok_response(cmd_id, {"cookies": cookies})
 
     elif op == "export":
         if not params.path:
             return error_response(cmd_id, "Missing 'path' parameter for export")
-        cookies = ctx.cookies()
+        cookies = await ctx.cookies()
         with open(params.path, "w") as f:
             json.dump(cookies, f, indent=2)
         return ok_response(cmd_id, {"path": params.path, "count": len(cookies)})
@@ -638,5 +664,5 @@ def _cmd_cookies(
             return error_response(
                 cmd_id, "Cookie import file must contain a JSON array"
             )
-        ctx.add_cookies(cast("list[SetCookieParam]", loaded))
+        await ctx.add_cookies(cast("list[SetCookieParam]", loaded))
         return ok_response(cmd_id, {"count": len(loaded)})

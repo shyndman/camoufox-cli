@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import cast
 
-from playwright.sync_api import Page
+from playwright.async_api import Page
 
 from camoufox_cli.refs import RefRegistry
 from camoufox_cli.snapshots import SnapshotStore, compute_aria_diff
@@ -15,7 +15,7 @@ class _FakeLocator:
     def __init__(self, snapshot_text: str) -> None:
         self._snapshot_text: str = snapshot_text
 
-    def aria_snapshot(self, *, mode: str = "default") -> str:
+    async def aria_snapshot(self, *, mode: str = "default") -> str:
         assert mode == "ai"
         return self._snapshot_text
 
@@ -31,7 +31,7 @@ class _FakePage:
             return _FakeLocator(self.body_snapshot)
         return _FakeLocator(self.scoped_snapshots[selector])
 
-    def evaluate(self, _js: str, arg: object = None) -> object:
+    async def evaluate(self, _js: str, arg: object = None) -> object:
         if isinstance(arg, list):
             pair = cast("list[str]", arg)
             key, fresh = pair[0], pair[1]
@@ -66,12 +66,14 @@ class TestComputeAriaDiff:
 
 
 class TestSnapshotStore:
-    def test_no_baseline_returns_full_and_writes_temp_file(self):
+    async def test_no_baseline_returns_full_and_writes_temp_file(self):
         store = SnapshotStore(session="unit-full")
         refs = RefRegistry()
         page = _FakePage('- heading "One" [ref=e1]\n- button "Go" [ref=e2]')
         try:
-            outcome = store.capture_after_action(_as_page(page), refs, before=None)
+            outcome = await store.capture_after_action(
+                _as_page(page), refs, before=None
+            )
             assert outcome.kind == "full"
             assert outcome.content == page.body_snapshot
             assert os.path.exists(outcome.file_path)
@@ -80,7 +82,7 @@ class TestSnapshotStore:
         finally:
             store.cleanup()
 
-    def test_same_doc_with_shared_refs_returns_diff(self):
+    async def test_same_doc_with_shared_refs_returns_diff(self):
         store = SnapshotStore(session="unit-diff")
         refs = RefRegistry()
         initial = (
@@ -90,12 +92,14 @@ class TestSnapshotStore:
         )
         page = _FakePage(initial)
         try:
-            _ = store.capture_after_action(_as_page(page), refs, before=None)
+            _ = await store.capture_after_action(_as_page(page), refs, before=None)
             before_state = store.get_state(_as_page(page))
             assert before_state is not None
 
             page.body_snapshot = '- generic [ref=e1]:\n  - heading "Main" [ref=e3]'
-            outcome = store.capture_after_action(_as_page(page), refs, before_state)
+            outcome = await store.capture_after_action(
+                _as_page(page), refs, before_state
+            )
 
             assert outcome.kind == "diff"
             assert outcome.content is not None
@@ -106,15 +110,17 @@ class TestSnapshotStore:
         finally:
             store.cleanup()
 
-    def test_same_doc_unchanged_reuses_file_path(self):
+    async def test_same_doc_unchanged_reuses_file_path(self):
         store = SnapshotStore(session="unit-same")
         refs = RefRegistry()
         snap = '- heading "Static" [ref=e1]\n- button "Noop" [ref=e2]'
         page = _FakePage(snap)
         try:
-            first = store.capture_after_action(_as_page(page), refs, before=None)
+            first = await store.capture_after_action(_as_page(page), refs, before=None)
             before_state = store.get_state(_as_page(page))
-            second = store.capture_after_action(_as_page(page), refs, before_state)
+            second = await store.capture_after_action(
+                _as_page(page), refs, before_state
+            )
 
             assert second.kind == "unchanged"
             assert second.content is None
@@ -122,47 +128,53 @@ class TestSnapshotStore:
         finally:
             store.cleanup()
 
-    def test_navigation_returns_full_even_when_ref_strings_collide(self):
+    async def test_navigation_returns_full_even_when_ref_strings_collide(self):
         store = SnapshotStore(session="unit-nav")
         refs = RefRegistry()
         page = _FakePage('- heading "Page 1" [ref=e1]\n- link "Next" [ref=e2]')
         try:
-            _ = store.capture_after_action(_as_page(page), refs, before=None)
+            _ = await store.capture_after_action(_as_page(page), refs, before=None)
             before_state = store.get_state(_as_page(page))
 
             # New document resets Playwright's ref counter back to e1, e2.
             page.navigate('- heading "Page 2" [ref=e1]\n- button "Save" [ref=e2]')
-            outcome = store.capture_after_action(_as_page(page), refs, before_state)
+            outcome = await store.capture_after_action(
+                _as_page(page), refs, before_state
+            )
 
             assert outcome.kind == "full"
             assert outcome.content == page.body_snapshot
         finally:
             store.cleanup()
 
-    def test_same_doc_with_zero_shared_refs_returns_full(self):
+    async def test_same_doc_with_zero_shared_refs_returns_full(self):
         store = SnapshotStore(session="unit-disjoint")
         refs = RefRegistry()
         page = _FakePage('- heading "Old" [ref=e1]')
         try:
-            _ = store.capture_after_action(_as_page(page), refs, before=None)
+            _ = await store.capture_after_action(_as_page(page), refs, before=None)
             before_state = store.get_state(_as_page(page))
 
             page.body_snapshot = '- heading "New" [ref=e9]'
-            outcome = store.capture_after_action(_as_page(page), refs, before_state)
+            outcome = await store.capture_after_action(
+                _as_page(page), refs, before_state
+            )
 
             assert outcome.kind == "full"
             assert outcome.content == page.body_snapshot
         finally:
             store.cleanup()
 
-    def test_explicit_capture_always_returns_full_and_supports_interactive(self):
+    async def test_explicit_capture_always_returns_full_and_supports_interactive(self):
         store = SnapshotStore(session="unit-explicit")
         refs = RefRegistry()
         full = '- heading "Title" [ref=e1]\n- button "Click" [ref=e2]'
         page = _FakePage(full)
         try:
-            first = store.capture_explicit(_as_page(page), refs)
-            second = store.capture_explicit(_as_page(page), refs, interactive=True)
+            first = await store.capture_explicit(_as_page(page), refs)
+            second = await store.capture_explicit(
+                _as_page(page), refs, interactive=True
+            )
 
             assert first.kind == "full"
             assert first.content == full
@@ -172,26 +184,26 @@ class TestSnapshotStore:
         finally:
             store.cleanup()
 
-    def test_explicit_scoped_preserves_body_baseline(self):
+    async def test_explicit_scoped_preserves_body_baseline(self):
         store = SnapshotStore(session="unit-scoped")
         refs = RefRegistry()
         full = '- heading "Title" [ref=e1]\n- button "Click" [ref=e2]'
         page = _FakePage(full)
         page.scoped_snapshots["form"] = '- button "Click" [ref=e2]'
         try:
-            _ = store.capture_explicit(_as_page(page), refs)
+            _ = await store.capture_explicit(_as_page(page), refs)
             baseline = store.get_state(_as_page(page))
-            scoped = store.capture_explicit(_as_page(page), refs, selector="form")
+            scoped = await store.capture_explicit(_as_page(page), refs, selector="form")
             assert scoped.content == '- button "Click" [ref=e2]'
             assert store.get_state(_as_page(page)) == baseline
         finally:
             store.cleanup()
 
-    def test_cleanup_removes_temp_directory(self):
+    async def test_cleanup_removes_temp_directory(self):
         store = SnapshotStore(session="unit-cleanup")
         refs = RefRegistry()
         page = _FakePage('- heading "Hi" [ref=e1]')
-        outcome = store.capture_after_action(_as_page(page), refs, before=None)
+        outcome = await store.capture_after_action(_as_page(page), refs, before=None)
         snap_dir = os.path.dirname(outcome.file_path)
         assert os.path.isdir(snap_dir)
         store.cleanup()
