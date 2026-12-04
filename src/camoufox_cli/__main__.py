@@ -2,9 +2,11 @@
 
 import argparse
 import logging
+import os
 import sys
 
 from .server import DaemonServer
+from .types import DEFAULT_IDLE_TIMEOUT, DEFAULT_RUNTIME_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -16,47 +18,22 @@ class _Args(argparse.Namespace):
     them from the command line.
     """
 
-    session: str = "default"
-    headless: bool = True
-    headed: bool = False
-    timeout: int = 1800
-    persistent: str | None = None
-    proxy: str | None = None
-    geoip: bool = True
-    locale: str | None = None
-    clone_from: str | None = None
+    runtime_dir: str = DEFAULT_RUNTIME_DIR
+    timeout: float = float(DEFAULT_IDLE_TIMEOUT)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="camoufox-cli daemon server")
-    _ = parser.add_argument("--session", default="default", help="Session name")
     _ = parser.add_argument(
-        "--headless", action="store_true", default=True, help="Run headless (default)"
-    )
-    _ = parser.add_argument("--headed", action="store_true", help="Show browser window")
-    _ = parser.add_argument(
-        "--timeout", type=int, default=1800, help="Idle timeout in seconds"
+        "--runtime-dir",
+        default=DEFAULT_RUNTIME_DIR,
+        help="Runtime directory for daemon socket, pid, lock, and log files",
     )
     _ = parser.add_argument(
-        "--persistent", default=None, help="Path for persistent browser profile"
-    )
-    _ = parser.add_argument("--proxy", default=None, help="Proxy server URL")
-    _ = parser.add_argument(
-        "--no-geoip",
-        dest="geoip",
-        action="store_false",
-        default=True,
-        help="Disable automatic GeoIP spoofing when using a proxy",
-    )
-    _ = parser.add_argument(
-        "--locale",
-        default=None,
-        help="Force browser locale (e.g. 'en-US' or 'en-US,zh-CN')",
-    )
-    _ = parser.add_argument(
-        "--clone-from",
-        default=None,
-        help="Seed an ephemeral profile copied from this persistent profile path",
+        "--timeout",
+        type=float,
+        default=float(DEFAULT_IDLE_TIMEOUT),
+        help="Idle timeout in seconds when no Browser has launched",
     )
     args = parser.parse_args(namespace=_Args())
 
@@ -66,20 +43,17 @@ def main():
         stream=sys.stderr,
     )
 
-    headless = not args.headed
-
     server = DaemonServer(
-        session=args.session,
-        headless=headless,
-        timeout=args.timeout,
-        persistent=args.persistent,
-        proxy=args.proxy,
-        geoip=args.geoip,
-        locale=args.locale,
-        clone_from=args.clone_from,
+        runtime_dir=args.runtime_dir,
+        default_timeout_s=args.timeout,
     )
 
-    logger.info("Starting daemon session=%s headless=%s", args.session, headless)
+    logger.info(
+        "Starting daemon pid=%d runtime_dir=%s default_timeout_s=%ss",
+        os.getpid(),
+        args.runtime_dir,
+        args.timeout,
+    )
     server.start()
 
 

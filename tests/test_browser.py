@@ -1,12 +1,16 @@
 """Tests for BrowserManager tab/page bookkeeping without launching a browser."""
 
-from typing import cast
+import asyncio
+import os
+from pathlib import Path
+from typing import cast, override
 
 import pytest
 from playwright.async_api import BrowserContext, Page
 
-from camoufox_cli.browser import BrowserManager
-from camoufox_cli.types import ProxySettings
+import camoufox_cli.browser as browser_mod
+from camoufox_cli.browser import PROFILE_LOCK_FILES, BrowserManager
+from camoufox_cli.types import BrowserLaunchConfig, ProxySettings
 
 
 class FakePage:
@@ -142,3 +146,134 @@ class TestProxyCredentialScoping:
         assert proxy.get("username") == "user"
         assert proxy.get("password") == "secretpass"
         assert proxy["server"] == "http://proxy.example:8899"
+
+
+class TestLaunchConfigCloneAndRollback:
+    async def test_clone_from_copies_profile_skips_locks_and_cleans_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = tmp_path / "source"
+        src.mkdir()
+        _ = (src / "cookies.sqlite").write_text("marker")
+        for lock_name in PROFILE_LOCK_FILES:
+            _ = (src / lock_name).write_text("locked")
+        os.symlink("127.0.0.1:+999", src / "dangling-lock")
+
+        monkeypatch.setattr(browser_mod, "_ensure_browser_installed", lambda: None)
+        monkeypatch.setattr(browser_mod, "AsyncCamoufox", _FakeAsyncCamoufox)
+        _FakeAsyncCamoufox.last_kwargs = None
+
+        mgr = BrowserManager(session="work")
+        cfg = BrowserLaunchConfig(headless=True, clone_from=str(src), locale="fr-FR")
+        await mgr.launch(config=cfg)
+
+        assert mgr.is_running is True
+        assert mgr.launch_config == cfg
+        eph = mgr._ephemeral_dir
+        assert eph is not None
+        assert (Path(eph) / "cookies.sqlite").read_text() == "marker"
+        for lock_name in PROFILE_LOCK_FILES:
+            assert not (Path(eph) / lock_name).exists()
+
+        kwargs = _FakeAsyncCamoufox.last_kwargs
+        assert kwargs is not None
+        assert kwargs["user_data_dir"] == eph
+        assert kwargs["persistent_context"] is True
+
+        await mgr.close()
+        assert not os.path.exists(eph)
+        assert mgr._ephemeral_dir is None
+        assert mgr.is_running is False
+
+    async def test_launch_rollback_on_enter_failure_allows_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        src = tmp_path / "source"
+        src.mkdir()
+        _ = (src / "data.txt").write_text("ok")
+
+        attempts = 0
+
+        class _FlakyCamoufox(_FakeAsyncCamoufox):
+            @override
+            async def __aenter__(self) -> _LaunchBrowser:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RuntimeError("boom on enter")
+                return await super().__aenter__()
+
+        monkeypatch.setattr(browser_mod, "_ensure_browser_installed", lambda: None)
+        monkeypatch.setattr(browser_mod, "AsyncCamoufox", _FlakyCamoufox)
+
+        mgr = BrowserManager(session="retry")
+        cfg = BrowserLaunchConfig(headless=True, clone_from=str(src))
+        with pytest.raises(RuntimeError, match="boom on enter"):
+            await mgr.launch(config=cfg)
+
+        assert mgr.is_running is False
+        assert mgr.launch_config is None
+        assert mgr._ephemeral_dir is None
+
+        await mgr.launch(config=cfg)
+        assert mgr.is_running is True
+        assert mgr._ephemeral_dir is not None
+        eph = mgr._ephemeral_dir
+        await mgr.close()
+        assert not os.path.exists(eph)
+
+    async def test_launch_rollback_calls_aexit_when_new_page_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        aexit_calls = 0
+
+        class _BrokenBrowser:
+            async def new_page(self) -> _LaunchPage:
+                raise RuntimeError("new_page failed")
+
+        class _FailNewPageCamoufox:
+            def __init__(self, **kwargs: object) -> None:
+                del kwargs
+
+            async def __aenter__(self) -> _BrokenBrowser:
+                return _BrokenBrowser()
+
+            async def __aexit__(self, *exc: object) -> bool:
+                nonlocal aexit_calls
+                aexit_calls += 1
+                return False
+
+        monkeypatch.setattr(browser_mod, "_ensure_browser_installed", lambda: None)
+        monkeypatch.setattr(browser_mod, "AsyncCamoufox", _FailNewPageCamoufox)
+
+        mgr = BrowserManager(session="s1")
+        with pytest.raises(RuntimeError, match="new_page failed"):
+            await mgr.launch(config=BrowserLaunchConfig(headless=True))
+
+        assert aexit_calls == 1
+        assert mgr.is_running is False
+        assert mgr._context is None
+        assert mgr._page is None
+        assert mgr.launch_config is None
+
+    async def test_concurrent_launch_serialized_by_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        enter_calls = 0
+
+        class _SlowCamoufox(_FakeAsyncCamoufox):
+            @override
+            async def __aenter__(self) -> _LaunchBrowser:
+                nonlocal enter_calls
+                enter_calls += 1
+                await asyncio.sleep(0.05)
+                return await super().__aenter__()
+
+        monkeypatch.setattr(browser_mod, "_ensure_browser_installed", lambda: None)
+        monkeypatch.setattr(browser_mod, "AsyncCamoufox", _SlowCamoufox)
+
+        mgr = BrowserManager(session="concurrent")
+        cfg = BrowserLaunchConfig(headless=True)
+        _ = await asyncio.gather(mgr.launch(config=cfg), mgr.launch(config=cfg))
+        assert enter_calls == 1
+        await mgr.close()

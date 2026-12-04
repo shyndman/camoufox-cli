@@ -24,6 +24,7 @@ from .models import (
     Command,
     CookiesCommand,
     CookiesParams,
+    ErrorResponse,
     EvalCommand,
     EvalParams,
     FillCommand,
@@ -65,12 +66,12 @@ from .models import (
 from .observer import PageObserver
 from .protocol import error_response, ok_response
 from .snapshots import PageSnapshotState, SnapshotOutcome
+from .types import BrowserLaunchConfig
 
 logger = logging.getLogger(__name__)
 
-# Actions the daemon can execute. ``install`` / ``sessions`` are valid commands
-# but handled CLI-side; if they reach the daemon they're treated as unknown.
-_DAEMON_ACTIONS = frozenset(
+# Session-scoped actions executed against a BrowserManager.
+_SESSION_ACTIONS = frozenset(
     {
         "open",
         "back",
@@ -100,6 +101,10 @@ _DAEMON_ACTIONS = frozenset(
     }
 )
 
+# Actions accepted by the daemon socket. ``install`` is CLI-only and never
+# reaches the daemon.
+_DAEMON_ACTIONS = _SESSION_ACTIONS | frozenset({"sessions"})
+
 # Mutating interaction and navigation commands wrapped in settle + snapshot.
 _OBSERVED_ACTIONS = frozenset(
     {
@@ -121,41 +126,60 @@ _OBSERVED_ACTIONS = frozenset(
 )
 
 
-async def execute(
-    manager: BrowserManager, raw: dict[str, object], headless: bool | None = None
-) -> Response:
-    """Validate a raw command, dispatch it, and return a response.
-
-    Validation lives here (not at the socket read) so a malformed or unknown
-    command becomes a graceful error response instead of crashing the daemon.
-    ``headless`` is the daemon's own launch mode, applied to ``open`` so the
-    client cannot dictate it.
-    """
+def parse_command_model(
+    raw: dict[str, object], *, allowed_actions: frozenset[str] = _DAEMON_ACTIONS
+) -> Command | ErrorResponse:
+    """Validate a raw command dict into a typed ``Command`` or ``ErrorResponse``."""
     cmd_id = str(raw.get("id", "?"))
     action = raw.get("action")
-    if action not in _DAEMON_ACTIONS:
+    if action not in allowed_actions:
         return error_response(cmd_id, f"Unknown action: {action}")
 
     try:
-        command = command_adapter.validate_python(raw)
+        return command_adapter.validate_python(raw)
     except ValidationError as e:
         return error_response(cmd_id, _format_validation_error(e))
 
-    if isinstance(command, OpenCommand) and headless is not None:
-        command.params.headless = headless
 
+async def execute_command(manager: BrowserManager, command: Command) -> Response:
+    """Execute a validated Session-scoped command against ``manager``."""
     try:
         if command.action in _OBSERVED_ACTIONS:
             return await _execute_observed(manager, command)
         return await _dispatch(manager, command)
     except Exception as e:
-        logger.exception("Command %s (%s) failed", command.action, command.id)
+        logger.exception(
+            "Command %s (%s) failed for session=%s browser=%s",
+            command.action,
+            command.id,
+            manager.session,
+            manager.browser_id,
+        )
         return error_response(command.id, str(e))
+
+
+async def execute(manager: BrowserManager, raw: dict[str, object]) -> Response:
+    """Validate a raw Session-scoped command, dispatch it, and return a response.
+
+    Validation lives here (not at the socket read) so a malformed or unknown
+    command becomes a graceful error response instead of crashing the daemon.
+    """
+    parsed = parse_command_model(raw, allowed_actions=_SESSION_ACTIONS)
+    if isinstance(parsed, ErrorResponse):
+        return parsed
+
+    return await execute_command(manager, parsed)
 
 
 async def _execute_observed(manager: BrowserManager, command: Command) -> Response:
     """Run an action with post-action settling and snapshot diffing/capture."""
-    logger.info("Executing observed command %s (%s)", command.action, command.id)
+    logger.info(
+        "Executing observed command %s (%s) for session=%s browser=%s",
+        command.action,
+        command.id,
+        manager.session,
+        manager.browser_id,
+    )
     page_before: Page | None = manager.get_page() if manager.is_running else None
     before_state: PageSnapshotState | None = (
         manager.snapshots.get_state(page_before) if page_before is not None else None
@@ -340,7 +364,15 @@ async def _cmd_open(
         return error_response(cmd_id, "Missing 'url' parameter")
 
     if not manager.is_running:
-        await manager.launch(headless=params.headless)
+        config = BrowserLaunchConfig(
+            headless=params.headless,
+            persistent=params.persistent,
+            proxy=params.proxy,
+            geoip=params.geoip,
+            locale=params.locale,
+            clone_from=params.clone_from,
+        )
+        await manager.launch(config=config)
 
     page = manager.get_page()
     _ = await page.goto(url, wait_until="domcontentloaded")

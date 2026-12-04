@@ -11,6 +11,7 @@ from playwright.async_api import Page
 from camoufox_cli.browser import BrowserManager
 from camoufox_cli.commands import execute
 from camoufox_cli.models import OkResponse
+from camoufox_cli.types import BrowserLaunchConfig
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
 
@@ -122,6 +123,19 @@ class TestCommandValidation:
         assert resp.success is False
         assert "path" in resp.error.lower()
 
+    async def test_close_rejects_all_param(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "close", "params": {"all": True}}
+        )
+        assert resp.success is False
+
+    async def test_sessions_rejected_by_session_execute(self):
+        resp = await execute(
+            self.manager, {"id": "r1", "action": "sessions", "params": {}}
+        )
+        assert resp.success is False
+        assert "Unknown action" in resp.error
+
 
 class TestBrowserNotLaunched:
     """Test commands that require browser when none is running."""
@@ -194,9 +208,11 @@ class TestOpenFailure:
         launch_calls = 0
         close_calls = 0
 
-        async def _launch(*, headless: bool = True) -> None:
+        async def _launch(
+            config: BrowserLaunchConfig | None = None, *, headless: bool = True
+        ) -> None:
             nonlocal launch_calls
-            del headless
+            del config, headless
             launch_calls += 1
 
         async def _close() -> None:
@@ -221,6 +237,87 @@ class TestOpenFailure:
         assert "has been closed" in resp.error
         assert launch_calls == 0
         assert close_calls == 0
+
+    async def test_open_passes_launch_config_to_manager(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manager = BrowserManager(session="cfg")
+        captured: list[BrowserLaunchConfig | None] = []
+
+        class _FakeLocator:
+            async def aria_snapshot(self, *, mode: str = "default") -> str:
+                del mode
+                return '- heading "Hi" [ref=e1]'
+
+        class _FakePage:
+            url: str = "https://example.com"
+
+            def on(self, event: str, fn: object) -> None:
+                del event, fn
+
+            def remove_listener(self, event: str, fn: object) -> None:
+                del event, fn
+
+            async def goto(self, url: str, *, wait_until: str = "load") -> None:
+                del wait_until
+                self.url = url
+
+            async def title(self) -> str:
+                return "Example"
+
+            async def evaluate(self, js: str, arg: object = None) -> object:
+                del js
+                if isinstance(arg, list):
+                    return "doc1"
+                return None
+
+            async def wait_for_timeout(self, ms: float) -> None:
+                del ms
+
+            def locator(self, selector: str) -> _FakeLocator:
+                del selector
+                return _FakeLocator()
+
+        page = _FakePage()
+
+        async def _launch(
+            config: BrowserLaunchConfig | None = None, *, headless: bool = True
+        ) -> None:
+            del headless
+            captured.append(config)
+            manager._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
+            manager._page = cast(Page, cast(object, page))
+
+        monkeypatch.setattr(manager, "launch", _launch)
+
+        resp = await execute(
+            manager,
+            {
+                "id": "r1",
+                "action": "open",
+                "session": "cfg",
+                "params": {
+                    "url": "https://example.com",
+                    "headless": False,
+                    "timeout": 42,
+                    "persistent": "/tmp/prof",
+                    "proxy": "http://127.0.0.1:8888",
+                    "geoip": False,
+                    "locale": "fr-FR",
+                },
+            },
+        )
+        assert isinstance(resp, OkResponse)
+        assert captured == [
+            BrowserLaunchConfig(
+                headless=False,
+                persistent="/tmp/prof",
+                proxy="http://127.0.0.1:8888",
+                geoip=False,
+                locale="fr-FR",
+                clone_from=None,
+            )
+        ]
 
 
 class TestBrowserIntegration:
