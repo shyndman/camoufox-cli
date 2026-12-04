@@ -57,7 +57,7 @@ def _session_state(name: str, manager: FakeManager) -> SessionState:
         name=name,
         browser_id=name,
         manager=manager,  # pyright: ignore[reportArgumentType] - duck-typed test double
-        timeout=60,
+        timeout_s=60,
     )
 
 
@@ -158,8 +158,8 @@ async def _send_async_command(
         await writer.wait_closed()
 
 
-def _tmp_server(tmp_path: Path, *, timeout: float = 60.0) -> DaemonServer:
-    return DaemonServer(runtime_dir=str(tmp_path), default_timeout=timeout)
+def _tmp_server(tmp_path: Path, *, timeout_s: float = 60.0) -> DaemonServer:
+    return DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=timeout_s)
 
 
 async def _wait_for_socket(sock_path: str) -> None:
@@ -473,7 +473,7 @@ class TestAsyncUnixServer:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_SECONDS", 0.01)
-        server = _tmp_server(tmp_path, timeout=0)
+        server = _tmp_server(tmp_path, timeout_s=0)
         task = asyncio.create_task(server.serve(install_signals=False))
 
         _ = await asyncio.wait_for(task, timeout=2.0)
@@ -631,7 +631,7 @@ class TestAsyncUnixServer:
         monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_SECONDS", 0.02)
         _install_fake_browser_ops(monkeypatch)
 
-        server = _tmp_server(tmp_path, timeout=60.0)
+        server = _tmp_server(tmp_path, timeout_s=60.0)
         task = asyncio.create_task(server.serve(install_signals=False))
         await _wait_for_socket(server.socket_path)
 
@@ -731,7 +731,7 @@ class TestAsyncUnixServer:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _install_fake_browser_ops(monkeypatch)
-        server = _tmp_server(tmp_path, timeout=300.0)
+        server = _tmp_server(tmp_path, timeout_s=300.0)
         task = asyncio.create_task(server.serve(install_signals=False))
         await _wait_for_socket(server.socket_path)
 
@@ -764,7 +764,7 @@ class TestAsyncUnixServer:
             monkeypatch, slow_action_delay=0.2, slow_session="busy"
         )
 
-        server = _tmp_server(tmp_path, timeout=60.0)
+        server = _tmp_server(tmp_path, timeout_s=60.0)
         task = asyncio.create_task(server.serve(install_signals=False))
         await _wait_for_socket(server.socket_path)
 

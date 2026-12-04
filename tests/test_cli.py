@@ -668,7 +668,7 @@ class TestCliSocketSafety:
                 return None
 
         monkeypatch.setattr(subprocess, "Popen", _FakePopen)
-        monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_SECONDS", 0.02)
+        monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_S", 0.02)
 
         try:
             spawn_daemon(str(tmp_path))
@@ -702,7 +702,7 @@ class TestCliSocketSafety:
                 return 0 if self._attempt == 1 else None
 
         monkeypatch.setattr(subprocess, "Popen", _FlakyPopen)
-        monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_SECONDS", 0.02)
+        monkeypatch.setattr(ops, "DAEMON_POLL_INTERVAL_S", 0.02)
 
         try:
             spawn_daemon(str(tmp_path))

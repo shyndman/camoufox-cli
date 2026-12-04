@@ -70,7 +70,7 @@ from .types import (
 
 PACKAGE_NAME = "camoufox-cli"
 CLI_CONNECT_MAX_ATTEMPTS: int = 5
-CLI_CONNECT_RETRY_DELAY_SECONDS: float = 0.2
+CLI_CONNECT_RETRY_DELAY_S: float = 0.2
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +229,7 @@ def _run(ctx: typer.Context, command: SessionCommand) -> None:
         except Exception as e:
             last_err = str(e)
             if attempt < CLI_CONNECT_MAX_ATTEMPTS - 1:
-                time.sleep(CLI_CONNECT_RETRY_DELAY_SECONDS * (attempt + 1))
+                time.sleep(CLI_CONNECT_RETRY_DELAY_S * (attempt + 1))
                 ops.ensure_daemon(f.runtime_dir)
     print(
         f"Error: Failed to connect to daemon after {CLI_CONNECT_MAX_ATTEMPTS} "

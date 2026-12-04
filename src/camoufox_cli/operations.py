@@ -27,9 +27,9 @@ from .types import DEFAULT_RUNTIME_DIR, resolve_runtime_paths
 logger = logging.getLogger(__name__)
 
 PROFILES_DIR = os.path.expanduser("~/.camoufox-cli/profiles")
-DAEMON_CONNECT_TIMEOUT_SECONDS: float = 2.0
-DAEMON_START_TIMEOUT_SECONDS: float = 5.0
-DAEMON_POLL_INTERVAL_SECONDS: float = 0.05
+DAEMON_CONNECT_TIMEOUT_S: float = 2.0
+DAEMON_START_TIMEOUT_S: float = 5.0
+DAEMON_POLL_INTERVAL_S: float = 0.05
 SOCKET_READ_CHUNK_SIZE: int = 4096
 
 
@@ -83,12 +83,10 @@ def send_command(sock_path: str, command: Command) -> Response:
         s.close()
 
 
-def _can_connect(
-    sock_path: str, timeout: float = DAEMON_CONNECT_TIMEOUT_SECONDS
-) -> bool:
+def _can_connect(sock_path: str, timeout_s: float = DAEMON_CONNECT_TIMEOUT_S) -> bool:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        s.settimeout(timeout)
+        s.settimeout(timeout_s)
         s.connect(sock_path)
         return True
     except OSError:
@@ -122,7 +120,7 @@ def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
     proc = _start_daemon_process(cmd, paths.log_path)
     logger.info("Spawned daemon pid=%d runtime_dir=%s", proc.pid, paths.runtime_dir)
 
-    deadline = time.monotonic() + DAEMON_START_TIMEOUT_SECONDS
+    deadline = time.monotonic() + DAEMON_START_TIMEOUT_S
     while time.monotonic() < deadline:
         if _can_connect(paths.socket_path):
             logger.info("Daemon ready at %s", paths.socket_path)
@@ -134,7 +132,7 @@ def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
                 break
             # Exiting daemon may still hold flock briefly after closing its
             # socket; pause and re-spawn once its lock is released.
-            time.sleep(DAEMON_POLL_INTERVAL_SECONDS)
+            time.sleep(DAEMON_POLL_INTERVAL_S)
             if _can_connect(paths.socket_path):
                 logger.info("Daemon ready at %s", paths.socket_path)
                 return
@@ -144,10 +142,10 @@ def spawn_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
             )
             continue
 
-        time.sleep(DAEMON_POLL_INTERVAL_SECONDS)
+        time.sleep(DAEMON_POLL_INTERVAL_S)
 
     print(
-        f"Error: Daemon did not start within {int(DAEMON_START_TIMEOUT_SECONDS)} "
+        f"Error: Daemon did not start within {int(DAEMON_START_TIMEOUT_S)} "
         + f"seconds; see {paths.log_path}",
         file=sys.stderr,
     )

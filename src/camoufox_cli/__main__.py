@@ -45,11 +45,11 @@ def main() -> None:
 
     server = DaemonServer(
         runtime_dir=args.runtime_dir,
-        default_timeout=args.timeout,
+        default_timeout_s=args.timeout,
     )
 
     logger.info(
-        "Starting daemon pid=%d runtime_dir=%s default_timeout=%ss",
+        "Starting daemon pid=%d runtime_dir=%s default_timeout_s=%ss",
         os.getpid(),
         args.runtime_dir,
         args.timeout,

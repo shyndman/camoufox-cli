@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 from .browser import BrowserManager
 from .commands import execute_command, parse_command_model
+from .fs import FileIdentity, file_identity, unlink_if_owned
 from .models import (
     CloseCommand,
     ErrorResponse,
@@ -42,23 +43,9 @@ IDLE_CHECK_INTERVAL_SECONDS: float = 1.0
 LOCK_FILE_MODE: int = 0o600
 
 
-class _FileIdentity(NamedTuple):
-    dev: int
-    ino: int
-
-
 class _CommandOutcome(NamedTuple):
     response: Response
     shutdown_reason: str | None = None
-
-
-def _file_identity(path: str) -> _FileIdentity | None:
-    """Return ``(st_dev, st_ino)`` for ``path``, or ``None`` if missing."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        return None
-    return _FileIdentity(dev=st.st_dev, ino=st.st_ino)
 
 
 @dataclass
@@ -68,12 +55,14 @@ class SessionState:
     name: str
     browser_id: str
     manager: BrowserManager
-    timeout: float
+    timeout_s: float
     command_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    """Serializes commands and idle reaping for this Session so concurrent
+    requests on the same Session never race on its Browser, refs, or Tabs."""
     last_activity: float = field(default_factory=time.monotonic)
-    # Signature of the live tab set after the previous command, used to inject
-    # the current tab list whenever the set of tabs changes for this Session.
     last_tab_sig: frozenset[int] | None = None
+    """Object-id signature of the Session's live Tab set after the previous
+    command, used to detect Tab changes for Tab-list injection."""
     in_flight: int = 0
 
 
@@ -84,17 +73,17 @@ class DaemonServer:
         self,
         *,
         runtime_dir: str = DEFAULT_RUNTIME_DIR,
-        default_timeout: float = DEFAULT_IDLE_TIMEOUT,
+        default_timeout_s: float = DEFAULT_IDLE_TIMEOUT,
     ) -> None:
         self.paths: RuntimePaths = resolve_runtime_paths(runtime_dir)
-        self.default_timeout: float = default_timeout
+        self.default_timeout_s: float = default_timeout_s
         self._sessions: dict[str, SessionState] = {}
         self._ever_launched_browser: bool = False
         self._stop_event: asyncio.Event = asyncio.Event()
         self._last_daemon_activity: float = time.monotonic()
         self._lock_fd: int | None = None
-        self._owned_pid_identity: _FileIdentity | None = None
-        self._owned_socket_identity: _FileIdentity | None = None
+        self._owned_pid_identity: FileIdentity | None = None
+        self._owned_socket_identity: FileIdentity | None = None
 
     @property
     def socket_path(self) -> str:
@@ -149,13 +138,13 @@ class DaemonServer:
             path=self.paths.socket_path,
             backlog=socket.SOMAXCONN,
         )
-        self._owned_socket_identity = _file_identity(self.paths.socket_path)
+        self._owned_socket_identity = file_identity(self.paths.socket_path)
         logger.info(
-            "Daemon listening on %s (pid=%d, backlog=%d, default_timeout=%ss)",
+            "Daemon listening on %s (pid=%d, backlog=%d, default_timeout_s=%ss)",
             self.paths.socket_path,
             os.getpid(),
             socket.SOMAXCONN,
-            self.default_timeout,
+            self.default_timeout_s,
         )
         return server
 
@@ -217,22 +206,15 @@ class DaemonServer:
             os.unlink(self.paths.pid_path)
         with open(self.paths.pid_path, "w", encoding="utf-8") as f:
             _ = f.write(str(os.getpid()))
-        self._owned_pid_identity = _file_identity(self.paths.pid_path)
+        self._owned_pid_identity = file_identity(self.paths.pid_path)
 
     def _cleanup_owned_files(self) -> None:
         # Never unlink lock_path: removing a lock file breaks flock mutual
         # exclusion across concurrent daemon spawns.
-        self._unlink_if_owned(self.paths.socket_path, self._owned_socket_identity)
-        self._unlink_if_owned(self.paths.pid_path, self._owned_pid_identity)
+        unlink_if_owned(self.paths.socket_path, self._owned_socket_identity)
+        unlink_if_owned(self.paths.pid_path, self._owned_pid_identity)
         self._owned_socket_identity = None
         self._owned_pid_identity = None
-
-    def _unlink_if_owned(self, path: str, owned_identity: _FileIdentity | None) -> None:
-        if owned_identity is None:
-            return
-        if _file_identity(path) == owned_identity:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)
 
     async def _read_command_line(self, reader: asyncio.StreamReader) -> str:
         data = b""
@@ -322,14 +304,14 @@ class DaemonServer:
                 name=cmd.session,
                 browser_id=browser_id,
                 manager=manager,
-                timeout=cmd.params.timeout,
+                timeout_s=cmd.params.timeout,
             )
             self._sessions[cmd.session] = state
             logger.info(
-                "Created Session state session=%s browser=%s (timeout=%ss)",
+                "Created Session state session=%s browser=%s (timeout_s=%ss)",
                 state.name,
                 state.browser_id,
-                state.timeout,
+                state.timeout_s,
             )
         return state
 
@@ -459,17 +441,17 @@ class DaemonServer:
                 if (
                     state.in_flight == 0
                     and not state.command_lock.locked()
-                    and now - state.last_activity > state.timeout
+                    and now - state.last_activity > state.timeout_s
                 ):
                     await self._reap_idle_session(state)
 
             if (
                 not self._sessions
                 and not self._ever_launched_browser
-                and now - self._last_daemon_activity > self.default_timeout
+                and now - self._last_daemon_activity > self.default_timeout_s
             ):
                 self._request_shutdown(
-                    f"idle timeout ({self.default_timeout}s) with no Browser launched"
+                    f"idle timeout ({self.default_timeout_s}s) with no Browser launched"
                 )
                 break
 
@@ -479,15 +461,15 @@ class DaemonServer:
                 return
             if state.in_flight > 0:
                 return
-            idle_for = time.monotonic() - state.last_activity
-            if idle_for <= state.timeout:
+            idle_for_s = time.monotonic() - state.last_activity
+            if idle_for_s <= state.timeout_s:
                 return
 
             logger.info(
                 "Session idle timeout reached (%.1fs > %ss); "
                 + "closing session=%s browser=%s",
-                idle_for,
-                state.timeout,
+                idle_for_s,
+                state.timeout_s,
                 state.name,
                 state.browser_id,
             )

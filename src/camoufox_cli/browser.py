@@ -244,7 +244,7 @@ class BrowserManager:
         self,
         camoufox: AsyncCamoufox | None,
         *,
-        failure_label: str,
+        teardown_reason: str,
         clear_snapshots: bool,
     ) -> None:
         if camoufox is not None:
@@ -252,8 +252,8 @@ class BrowserManager:
                 _ = await camoufox.__aexit__(None, None, None)
             except Exception:
                 logger.warning(
-                    "%s (session=%s browser=%s)",
-                    failure_label,
+                    "Error closing Browser during %s (session=%s browser=%s)",
+                    teardown_reason,
                     self.session,
                     self.browser_id,
                     exc_info=True,
@@ -273,7 +273,7 @@ class BrowserManager:
     async def _rollback_launch(self, camoufox: AsyncCamoufox | None) -> None:
         await self._teardown_browser(
             camoufox,
-            failure_label="Error closing partial Browser during rollback",
+            teardown_reason="launch rollback",
             clear_snapshots=False,
         )
 
@@ -420,7 +420,7 @@ class BrowserManager:
             was_running = self._camoufox is not None
             await self._teardown_browser(
                 self._camoufox,
-                failure_label="Error closing browser",
+                teardown_reason="close",
                 clear_snapshots=True,
             )
             if was_running:

@@ -55,7 +55,7 @@ def daemon(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """Start a DaemonServer in a background thread for all e2e tests."""
     runtime_dir = str(tmp_path_factory.mktemp("e2e-daemon"))
     paths = resolve_runtime_paths(runtime_dir)
-    server = DaemonServer(runtime_dir=runtime_dir, default_timeout=300)
+    server = DaemonServer(runtime_dir=runtime_dir, default_timeout_s=300)
     thread = threading.Thread(target=_start_daemon_thread, args=(server,), daemon=True)
     thread.start()
     wait_for_socket(paths.socket_path)
@@ -261,7 +261,7 @@ class TestE2E:
     def test_close_shuts_down_daemon(self, tmp_path: Path):
         """Close command on last Browser shuts down the daemon immediately."""
         paths = resolve_runtime_paths(str(tmp_path))
-        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout=300)
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
         thread = threading.Thread(
             target=_start_daemon_thread, args=(server,), daemon=True
         )
@@ -297,7 +297,7 @@ class TestE2E:
     ):
         """Two Standalone Sessions run concurrently with isolated cookies/DOM."""
         paths = resolve_runtime_paths(str(tmp_path))
-        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout=300)
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
         thread = threading.Thread(
             target=_start_daemon_thread, args=(server,), daemon=True
         )
@@ -419,7 +419,7 @@ class TestE2E:
     def test_per_session_idle_timeout_e2e(self, tmp_path: Path):
         """Idle Standalone Session times out without disturbing sibling Session."""
         paths = resolve_runtime_paths(str(tmp_path))
-        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout=300)
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
         thread = threading.Thread(
             target=_start_daemon_thread, args=(server,), daemon=True
         )
