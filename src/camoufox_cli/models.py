@@ -463,8 +463,8 @@ class Identity(BaseModel):
     created_at: str
     os: str
     locale: str | None = None
-    # browserforge Fingerprint as a plain dict (dataclasses.asdict). Opaque to
-    # us — we only round-trip it back through identity._rebuild_dataclass.
+    # fpgen fingerprint dict from camoufox.fingerprints.generate_fingerprint().
+    # Opaque to us — persisted as JSON and passed straight back to Camoufox.
     fingerprint: dict[str, JsonValue]
     config: Config = Field(default_factory=Config)
 

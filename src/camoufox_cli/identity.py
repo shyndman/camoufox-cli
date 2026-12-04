@@ -13,14 +13,15 @@ stored identity always reflects the most recent intent.
 
 from __future__ import annotations
 
-import dataclasses
 import datetime
+import logging
 import random
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 
 from .models import IDENTITY_FILENAME, Config, Geo, Identity
+
+logger = logging.getLogger(__name__)
 
 
 def _host_os() -> str:
@@ -49,32 +50,28 @@ def load_or_create(
 ) -> Identity:
     """Return the identity for this persistent directory.
 
-    On first launch, a fresh identity is generated and written:
-      - fingerprint: browserforge, firefox, host OS
-      - canvas/font seeds: random, stored so future launches reproduce them
-      - timezone/geolocation: derived via GeoIP if proxy is set and geoip=True
-      - locale: recorded if passed on this first launch, else null
-
-    On subsequent launches, ``<persistent_dir>/camoufox-cli.json`` is loaded.
-    Fields the user explicitly passes on the command line overwrite the
-    stored values (``--locale``; ``--proxy`` + geoip re-derives timezone /
-    geolocation). Fingerprint, OS, and canvas/font seeds are never touched
-    after first launch.
+    On first launch, generates and writes a fresh fpgen fingerprint, random
+    canvas/font seeds, optional proxy-derived GeoIP, and locale. On subsequent
+    launches, reloads ``<persistent_dir>/camoufox-cli.json`` and applies any
+    explicit CLI overrides (``--locale``; ``--proxy`` + geoip).
     """
     path = _identity_path(persistent_dir)
+
     if path.exists():
+        logger.info("Loading existing persistent identity from %s", path)
         identity = Identity.model_validate_json(path.read_text())
+
         if _apply_cli_overrides(identity, locale, proxy, geoip):
+            logger.info("Persisting CLI overrides to identity at %s", path)
             _write(path, identity)
+
         return identity
 
-    from browserforge.fingerprints import Fingerprint, FingerprintGenerator
+    from camoufox.fingerprints import generate_fingerprint
 
     os_ = _host_os()
-    generator: FingerprintGenerator = FingerprintGenerator(browser="firefox", os=os_)
-    # browserforge's generate() ends in an untyped **header_kwargs, so pyright
-    # treats the method type as partially unknown (return is still Fingerprint).
-    fp: Fingerprint = generator.generate()  # pyright: ignore[reportUnknownMemberType]
+    logger.info("Generating new persistent identity for os=%s at %s", os_, path)
+    fp = generate_fingerprint(os=os_)
 
     config = Config(
         canvas_aa_offset=random.randint(-50, 50),
@@ -89,12 +86,13 @@ def load_or_create(
         created_at=datetime.datetime.now(datetime.UTC).isoformat(),
         os=os_,
         locale=locale,
-        fingerprint=dataclasses.asdict(fp),
+        fingerprint=fp,
         config=config,
     )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     _write(path, identity)
+    logger.info("Saved new persistent identity to %s", path)
     return identity
 
 
@@ -108,6 +106,7 @@ def _apply_cli_overrides(
     changed = False
 
     if locale is not None and identity.locale != locale:
+        logger.info("Updating identity locale from %r to %r", identity.locale, locale)
         identity.locale = locale
         changed = True
 
@@ -123,19 +122,25 @@ def _merge_geo(config: Config, derived: Geo | None) -> bool:
     """Merge proxy-derived geo into config. Return True if anything changed."""
     if not derived:
         return False
+
     changed = False
+
     if derived.timezone and config.timezone != derived.timezone:
         config.timezone = derived.timezone
         changed = True
+
     if config.geolocation_latitude != derived.latitude:
         config.geolocation_latitude = derived.latitude
         changed = True
+
     if config.geolocation_longitude != derived.longitude:
         config.geolocation_longitude = derived.longitude
         changed = True
+
     if derived.accuracy is not None and config.geolocation_accuracy != derived.accuracy:
         config.geolocation_accuracy = derived.accuracy
         changed = True
+
     return changed
 
 
@@ -145,11 +150,8 @@ def to_launch_kwargs(identity: Identity) -> dict[str, object]:
     Returns fingerprint/os/config (always) and locale (when set). Does NOT
     set persistent_context/user_data_dir — the caller handles those.
     """
-    from browserforge.fingerprints import Fingerprint
-
-    fp = _rebuild_dataclass(Fingerprint, identity.fingerprint)
     kwargs: dict[str, object] = {
-        "fingerprint": fp,
+        "fingerprint": identity.fingerprint,
         "os": identity.os,
         "config": identity.config.model_dump(by_alias=True, exclude_none=True),
     }
@@ -162,39 +164,27 @@ def to_launch_kwargs(identity: Identity) -> dict[str, object]:
     return kwargs
 
 
-def _rebuild_dataclass(cls: object, value: object) -> object:
-    """Reconstruct a nested dataclass tree from a plain dict."""
-    if value is None:
-        return None
-    if (
-        isinstance(cls, type)
-        and dataclasses.is_dataclass(cls)
-        and isinstance(value, Mapping)
-    ):
-        kwargs: dict[str, object] = {}
-        for f in dataclasses.fields(cls):
-            field_type: object = f.type
-            # value is an opaque Mapping (browserforge asdict output, no element
-            # types), so .get() is partially unknown — reconstruction is reflective.
-            field_value: object = value.get(f.name)  # pyright: ignore[reportUnknownMemberType]
-            kwargs[f.name] = _rebuild_dataclass(field_type, field_value)
-        return cls(**kwargs)
-    return value
-
-
 def _geolocate_proxy(proxy_url: str) -> Geo | None:
     """Return the proxy's public-IP geolocation, or None if anything fails."""
     try:
-        from camoufox.ip import public_ip, valid_ipv4, valid_ipv6
-        from camoufox.locale import get_geolocation
+        from camoufox.geolocation import get_geolocation
+        from camoufox.ip import public_ip
     except Exception:
+        logger.warning(
+            "GeoIP dependencies unavailable; skipping proxy geolocation",
+            exc_info=True,
+        )
         return None
 
     try:
         ip = public_ip(_proxy_url_with_auth(proxy_url))
-        if not (valid_ipv4(ip) or valid_ipv6(ip)):
-            return None
         geo = get_geolocation(ip)
+        logger.info(
+            "Resolved proxy geolocation timezone=%s lat=%s lon=%s",
+            geo.timezone,
+            geo.latitude,
+            geo.longitude,
+        )
         return Geo(
             timezone=geo.timezone,
             latitude=geo.latitude,
@@ -202,6 +192,7 @@ def _geolocate_proxy(proxy_url: str) -> Geo | None:
             accuracy=geo.accuracy if geo.accuracy else None,
         )
     except Exception:
+        logger.warning("Proxy geolocation lookup failed", exc_info=True)
         return None
 
 
