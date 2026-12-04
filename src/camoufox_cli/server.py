@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 from .browser import BrowserManager
 from .commands import execute_command, parse_command_model
-from .fs import FileIdentity, file_identity, unlink_if_owned
+from .foundation.fs import FileIdentity, file_identity, unlink_if_owned
 from .models import (
     CloseCommand,
     ErrorResponse,
