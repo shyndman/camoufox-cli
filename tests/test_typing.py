@@ -3,8 +3,8 @@ from typing import cast
 import pytest
 
 from camoufox_cli import commands
-from camoufox_cli.browser import BrowserManager
 from camoufox_cli.models import RefTextParams
+from camoufox_cli.session import Session
 
 
 class _FakeLocator:
@@ -23,12 +23,12 @@ class _FakeLocator:
         self.filled.append(text)
 
 
-def _mgr() -> BrowserManager:
-    return cast(BrowserManager, object())
+def _session() -> Session:
+    return cast(Session, object())
 
 
 def _patch_resolve(monkeypatch: pytest.MonkeyPatch, fake: _FakeLocator) -> None:
-    def resolve(_manager: BrowserManager, _ref: str) -> _FakeLocator:
+    def resolve(_session: Session, _ref: str) -> _FakeLocator:
         return fake
 
     monkeypatch.setattr(commands, "_resolve_ref", resolve)
@@ -40,7 +40,7 @@ async def test_type_humanized_presses_with_dwell(
     fake = _FakeLocator()
     _patch_resolve(monkeypatch, fake)
     _ = await commands._cmd_type(
-        _mgr(), "r1", RefTextParams(ref="@e1", text="hi there")
+        _session(), "r1", RefTextParams(ref="@e1", text="hi there")
     )
     assert fake.seq is None
     assert fake.presses and all(d is not None for _, d in fake.presses)
@@ -52,7 +52,7 @@ async def test_type_no_humanize_uses_press_sequentially(
     fake = _FakeLocator()
     _patch_resolve(monkeypatch, fake)
     _ = await commands._cmd_type(
-        _mgr(), "r1", RefTextParams(ref="@e1", text="hi", humanize=False)
+        _session(), "r1", RefTextParams(ref="@e1", text="hi", humanize=False)
     )
     assert fake.seq == "hi"
     assert not fake.presses
@@ -63,7 +63,7 @@ async def test_fill_humanized_clears_then_types(
 ) -> None:
     fake = _FakeLocator()
     _patch_resolve(monkeypatch, fake)
-    _ = await commands._cmd_fill(_mgr(), "r1", RefTextParams(ref="@e1", text="abc"))
+    _ = await commands._cmd_fill(_session(), "r1", RefTextParams(ref="@e1", text="abc"))
     assert fake.filled == [""]
     assert fake.presses
 
@@ -72,7 +72,7 @@ async def test_fill_no_humanize_sets_value(monkeypatch: pytest.MonkeyPatch) -> N
     fake = _FakeLocator()
     _patch_resolve(monkeypatch, fake)
     _ = await commands._cmd_fill(
-        _mgr(), "r1", RefTextParams(ref="@e1", text="abc", humanize=False)
+        _session(), "r1", RefTextParams(ref="@e1", text="abc", humanize=False)
     )
     assert fake.filled == ["abc"]
     assert not fake.presses

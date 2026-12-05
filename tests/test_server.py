@@ -9,13 +9,18 @@ import sys
 import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
-from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from playwright.async_api import BrowserContext, Page
 
 import camoufox_cli.commands as commands_mod
-import camoufox_cli.server as server_mod
-from camoufox_cli.browser import BrowserManager
+import camoufox_cli.registry as registry_mod
+from camoufox_cli.browser import BrowserRuntime
+from camoufox_cli.foundation.runtime_guard import (
+    DaemonAlreadyRunningError,
+    DaemonRuntimeGuard,
+)
 from camoufox_cli.models import (
     CloseCommand,
     Command,
@@ -24,41 +29,83 @@ from camoufox_cli.models import (
     OpenCommand,
     Response,
     ResponseData,
+    SessionInfo,
     response_adapter,
 )
 from camoufox_cli.protocol import error_response, ok_response
-from camoufox_cli.server import DaemonServer, SessionState
-from camoufox_cli.types import BrowserLaunchConfig, Tab
+from camoufox_cli.registry import IdleTimer, _inject_tab_changes
+from camoufox_cli.server import DaemonServer
+from camoufox_cli.session import Session
+from camoufox_cli.types import BrowserLaunchConfig, Tab, resolve_runtime_paths
 
 
-class FakeManager:
+class _StubPage:
+    def __init__(self, url: str = "https://x", title: str = "T") -> None:
+        self.url: str = url
+        self._title: str = title
+
+    async def title(self) -> str:
+        return self._title
+
+
+class _StubContext:
+    def __init__(self, pages: list[object]) -> None:
+        self.pages: list[object] = pages
+
+
+class _StubBrowser:
+    def __init__(self, running: bool) -> None:
+        self.is_running: bool = running
+
+
+class FakeSession:
     def __init__(
-        self, pages: list[object], tabs: list[Tab], running: bool = True
+        self,
+        name: str,
+        pages: list[object],
+        tabs: list[Tab],
+        *,
+        browser_id: str | None = None,
+        share: str | None = None,
+        running: bool = True,
     ) -> None:
+        self.name: str = name
+        self.browser_id: str = browser_id or share or name
+        self.share: str | None = share
         self._pages: list[object] = pages
         self._tabs: list[Tab] = tabs
         self._running: bool = running
+        self._last_tab_sig: frozenset[int] | None = None
+        self.browser: _StubBrowser = _StubBrowser(running)
 
     @property
     def is_running(self) -> bool:
         return self._running
 
-    def get_context(self) -> SimpleNamespace:
+    @property
+    def has_tabs(self) -> bool:
+        return self._running and bool(self._pages)
+
+    def live_tabs(self) -> list[object]:
         if not self._running:
-            raise RuntimeError("Browser not launched.")
-        return SimpleNamespace(pages=self._pages)
+            return []
+        return list(self._pages)
 
     async def get_tabs(self) -> list[Tab]:
         return self._tabs
 
+    async def tabs_if_changed(self) -> list[Tab] | None:
+        if not self.is_running:
+            return None
+        sig = frozenset(id(p) for p in self.live_tabs())
+        if sig == self._last_tab_sig:
+            return None
+        self._last_tab_sig = sig
+        return await self.get_tabs()
 
-def _session_state(name: str, manager: FakeManager) -> SessionState:
-    return SessionState(
-        name=name,
-        browser_id=name,
-        manager=manager,  # pyright: ignore[reportArgumentType] - duck-typed test double
-        timeout_s=60,
-    )
+
+def _as_session(session: FakeSession) -> Session:
+    return cast(Session, cast(object, session))
 
 
 def _ok(data: dict[str, object] | None = None) -> OkResponse:
@@ -75,58 +122,86 @@ class TestInjectTabChanges:
     async def test_injects_tab_list_when_set_changes(self):
         pages = [object(), object()]
         tabs = [_tab(0, True), _tab(1, False)]
-        d = DaemonServer()
-        state = _session_state("s1", FakeManager(pages, tabs))
+        session = _as_session(FakeSession("s1", pages, tabs))
 
         resp = _ok()
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert resp.data is not None
         assert resp.data.tabs == tabs
 
     async def test_does_not_reinject_when_set_unchanged(self):
         pages = [object(), object()]
-        d = DaemonServer()
-        state = _session_state("s1", FakeManager(pages, [_tab(0, True)]))
+        session = _as_session(FakeSession("s1", pages, [_tab(0, True)]))
 
         first = _ok()
-        await d._inject_tab_changes(state, first)
+        await _inject_tab_changes(session, first)
         assert first.data is not None and first.data.tabs is not None
 
         second = _ok()
-        await d._inject_tab_changes(state, second)
+        await _inject_tab_changes(session, second)
         assert second.data is None or second.data.tabs is None
 
     async def test_tracks_sessions_independently(self):
-        d = DaemonServer()
-        s1 = _session_state("s1", FakeManager([object()], [_tab(0, True, "https://1")]))
-        s2 = _session_state("s2", FakeManager([object()], [_tab(0, True, "https://2")]))
+        s1 = _as_session(FakeSession("s1", [object()], [_tab(0, True, "https://1")]))
+        s2 = _as_session(FakeSession("s2", [object()], [_tab(0, True, "https://2")]))
 
         r1 = _ok()
         r2 = _ok()
-        await d._inject_tab_changes(s1, r1)
-        await d._inject_tab_changes(s2, r2)
+        await _inject_tab_changes(s1, r1)
+        await _inject_tab_changes(s2, r2)
 
         assert r1.data is not None and r1.data.tabs is not None
         assert r2.data is not None and r2.data.tabs is not None
         assert r1.data.tabs[0]["url"] == "https://1"
         assert r2.data.tabs[0]["url"] == "https://2"
 
+    async def test_shared_browser_session_only_injects_owned_tabs(self):
+        p1, p2 = _StubPage("https://w1", "W1"), _StubPage("https://w2", "W2")
+        runtime = BrowserRuntime(browser_id="pool", shared=True)
+        runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
+        runtime._context = cast(BrowserContext, cast(object, _StubContext([p1, p2])))
+
+        s1 = Session(name="w1", browser=runtime, share="pool")
+        s1._tabs = [cast(Page, cast(object, p1))]
+        s1._active_tab = cast(Page, cast(object, p1))
+        s2 = Session(name="w2", browser=runtime, share="pool")
+        s2._tabs = [cast(Page, cast(object, p2))]
+        s2._active_tab = cast(Page, cast(object, p2))
+
+        r1, r2 = _ok(), _ok()
+        await _inject_tab_changes(s1, r1)
+        await _inject_tab_changes(s2, r2)
+
+        assert r1.data is not None and r1.data.tabs == [
+            _tab(0, True, "https://w1", "W1")
+        ]
+        assert r2.data is not None and r2.data.tabs == [
+            _tab(0, True, "https://w2", "W2")
+        ]
+
+        # Opening a second tab in w1 does NOT trigger tab-change injection in w2.
+        p1b = _StubPage("https://w1b", "W1b")
+        cast(_StubContext, cast(object, runtime.get_context())).pages.append(p1b)
+        s1._tabs.append(cast(Page, cast(object, p1b)))
+
+        r2_next = _ok()
+        await _inject_tab_changes(s2, r2_next)
+        assert r2_next.data is None or r2_next.data.tabs is None
+
     async def test_skips_when_browser_not_running(self):
-        d = DaemonServer()
-        state = _session_state("s1", FakeManager([], [], running=False))
+        session = _as_session(FakeSession("s1", [], [], running=False))
 
         resp = _ok()
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert resp.data is None or resp.data.tabs is None
 
     async def test_skips_on_failed_response(self):
-        d = DaemonServer()
-        state = _session_state("s1", FakeManager([object()], [_tab(0, True)]))
+        session = _as_session(FakeSession("s1", [object()], [_tab(0, True)]))
 
         resp = ErrorResponse(id="r1", error="boom")
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert isinstance(resp, ErrorResponse)
 
@@ -134,11 +209,10 @@ class TestInjectTabChanges:
         """A tab command already carries its own list; injection must not clobber it."""
         pages = [object()]
         handler_tabs = [_tab(0, True, url="https://handler")]
-        d = DaemonServer()
-        state = _session_state("s1", FakeManager(pages, [_tab(0, False)]))
+        session = _as_session(FakeSession("s1", pages, [_tab(0, False)]))
 
         resp = _ok({"tabs": handler_tabs})
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert resp.data is not None
         assert resp.data.tabs == handler_tabs
@@ -170,98 +244,131 @@ async def _wait_for_socket(sock_path: str) -> None:
     raise TimeoutError(f"Socket {sock_path} did not appear")
 
 
+class _FakeLocator:
+    async def aria_snapshot(self, *, mode: str = "default") -> str:
+        del mode
+        return '- heading "Hi" [ref=e1]'
+
+
+class _FakePage:
+    def __init__(self, context: "_FakeContext") -> None:
+        self._context: _FakeContext = context
+        self.url: str = "https://example.com"
+        self.closed: bool = False
+
+    def on(self, event: str, fn: object) -> None:
+        del event, fn
+
+    def remove_listener(self, event: str, fn: object) -> None:
+        del event, fn
+
+    async def goto(self, url: str, *, wait_until: str = "load") -> None:
+        del wait_until
+        self.url = url
+
+    async def title(self) -> str:
+        return f"Title:{self.url}"
+
+    async def bring_to_front(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        self.closed = True
+        if self in self._context.pages:
+            self._context.pages.remove(self)
+
+    async def evaluate(self, js: str, arg: object = None) -> object:
+        del js
+        if isinstance(arg, list):
+            return "doc1"
+        return None
+
+    async def wait_for_timeout(self, ms: float) -> None:
+        await asyncio.sleep(ms / 1000.0)
+
+    def locator(self, selector: str) -> _FakeLocator:
+        del selector
+        return _FakeLocator()
+
+
+class _FakeContext:
+    def __init__(self) -> None:
+        self.pages: list[_FakePage] = []
+
+    async def new_page(self) -> _FakePage:
+        page = _FakePage(self)
+        self.pages.append(page)
+        return page
+
+
 def _install_fake_browser_ops(
     monkeypatch: pytest.MonkeyPatch,
     *,
     launch_configs: dict[str, BrowserLaunchConfig] | None = None,
-    blocked_launch_sessions: set[str] | None = None,
-    fail_once_sessions: set[str] | None = None,
+    blocked_launch_browsers: set[str] | None = None,
+    fail_once_browsers: set[str] | None = None,
     slow_action_delay: float = 0.0,
     slow_session: str | None = None,
     active_counter: dict[str, int] | None = None,
     max_concurrent_by_session: dict[str, int] | None = None,
     launch_counts: dict[str, int] | None = None,
+    browser_closes: dict[str, int] | None = None,
+    contexts_by_browser: dict[str, _FakeContext] | None = None,
+    pages_by_session: dict[str, list[_FakePage]] | None = None,
 ) -> None:
-    """Patch BrowserManager launch/close and command execution for unit tests."""
+    """Patch BrowserRuntime launch/close and command execution for unit tests."""
 
-    class _FakeLocator:
-        async def aria_snapshot(self, *, mode: str = "default") -> str:
-            del mode
-            return '- heading "Hi" [ref=e1]'
-
-    class _FakePage:
-        url: str = "https://example.com"
-
-        def on(self, event: str, fn: object) -> None:
-            del event, fn
-
-        def remove_listener(self, event: str, fn: object) -> None:
-            del event, fn
-
-        async def goto(self, url: str, *, wait_until: str = "load") -> None:
-            del wait_until
-            self.url = url
-
-        async def title(self) -> str:
-            return "Example"
-
-        async def evaluate(self, js: str, arg: object = None) -> object:
-            del js
-            if isinstance(arg, list):
-                return "doc1"
-            return None
-
-        async def wait_for_timeout(self, ms: float) -> None:
-            await asyncio.sleep(ms / 1000.0)
-
-        def locator(self, selector: str) -> _FakeLocator:
-            del selector
-            return _FakeLocator()
-
-    class _FakeContext:
-        def __init__(self, page: _FakePage) -> None:
-            self.pages: list[_FakePage] = [page]
-
-    async def _fake_launch(
-        self: BrowserManager,
+    async def _fake_open_tab(
+        self: BrowserRuntime,
         config: BrowserLaunchConfig | None = None,
         *,
         headless: bool = True,
-    ) -> None:
+    ) -> Page:
         async with self._launch_lock:
             if self._camoufox is not None:
-                return
+                ctx = cast(_FakeContext, cast(object, self.get_context()))
+                return cast(Page, cast(object, await ctx.new_page()))
+
             effective = config or BrowserLaunchConfig(headless=headless)
             if launch_counts is not None:
-                launch_counts[self.session] = launch_counts.get(self.session, 0) + 1
-            if fail_once_sessions and self.session in fail_once_sessions:
-                fail_once_sessions.remove(self.session)
-                raise RuntimeError(f"Simulated launch failure for {self.session}")
-            if blocked_launch_sessions and self.session in blocked_launch_sessions:
+                launch_counts[self.browser_id] = (
+                    launch_counts.get(self.browser_id, 0) + 1
+                )
+            if fail_once_browsers and self.browser_id in fail_once_browsers:
+                fail_once_browsers.remove(self.browser_id)
+                raise RuntimeError(f"Simulated launch failure for {self.browser_id}")
+            if blocked_launch_browsers and self.browser_id in blocked_launch_browsers:
                 await asyncio.sleep(0.05)
-            page = _FakePage()
-            ctx = _FakeContext(page)
+
+            ctx = _FakeContext()
+            page = await ctx.new_page()
             self._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
-            self._context = ctx  # pyright: ignore[reportAttributeAccessIssue]
-            self._page = page  # pyright: ignore[reportAttributeAccessIssue]
+            self._context = cast(BrowserContext, cast(object, ctx))
             self._launch_config = effective
             if launch_configs is not None:
-                launch_configs[self.session] = effective
+                launch_configs[self.browser_id] = effective
+            if contexts_by_browser is not None:
+                contexts_by_browser[self.browser_id] = ctx
+            return cast(Page, cast(object, page))
 
-    async def _fake_close(self: BrowserManager) -> None:
+    async def _fake_close(self: BrowserRuntime) -> None:
         async with self._launch_lock:
+            was_running = self._camoufox is not None
             self._camoufox = None
             self._context = None
-            self._page = None
             self._launch_config = None
+            if was_running and browser_closes is not None:
+                browser_closes[self.browser_id] = (
+                    browser_closes.get(self.browser_id, 0) + 1
+                )
 
-    monkeypatch.setattr(BrowserManager, "launch", _fake_launch)
-    monkeypatch.setattr(BrowserManager, "close", _fake_close)
+    monkeypatch.setattr(BrowserRuntime, "open_initial_or_new_tab", _fake_open_tab)
+    monkeypatch.setattr(BrowserRuntime, "close", _fake_close)
 
     orig_execute = commands_mod.execute_command
 
-    async def _spy_execute(manager: BrowserManager, command: Command) -> Response:
-        sess = manager.session
+    async def _spy_execute(session: Session, command: Command) -> Response:
+        sess = session.name
         if active_counter is not None and max_concurrent_by_session is not None:
             active_counter[sess] = active_counter.get(sess, 0) + 1
             max_concurrent_by_session[sess] = max(
@@ -269,22 +376,28 @@ def _install_fake_browser_ops(
             )
         try:
             if isinstance(command, OpenCommand):
-                if not manager.is_running:
-                    cfg = BrowserLaunchConfig(
-                        headless=command.params.headless,
-                        persistent=command.params.persistent,
-                        proxy=command.params.proxy,
-                        geoip=command.params.geoip,
-                        locale=command.params.locale,
-                        clone_from=command.params.clone_from,
+                if not command.params.url:
+                    return error_response(command.id, "Missing 'url' parameter")
+                cfg = BrowserLaunchConfig(
+                    headless=command.params.headless,
+                    persistent=command.params.persistent,
+                    proxy=command.params.proxy,
+                    geoip=command.params.geoip,
+                    locale=command.params.locale,
+                    clone_from=command.params.clone_from,
+                )
+                page = await session.ensure_tab(config=cfg)
+                if pages_by_session is not None:
+                    pages_by_session.setdefault(sess, []).append(
+                        cast(_FakePage, cast(object, page))
                     )
-                    await manager.launch(config=cfg)
-                _ = await manager.get_page().goto(command.params.url)
+                _ = await page.goto(command.params.url)
+                session.push_history(page.url)
                 return ok_response(
-                    command.id, {"url": command.params.url, "title": "Example"}
+                    command.id, {"url": page.url, "title": await page.title()}
                 )
             if isinstance(command, CloseCommand):
-                await manager.close()
+                await session.close()
                 return ok_response(command.id, {"closed": True})
             if (
                 slow_action_delay > 0
@@ -292,14 +405,14 @@ def _install_fake_browser_ops(
                 and sess == slow_session
             ):
                 await asyncio.sleep(slow_action_delay)
-            return await orig_execute(manager, command)
+            return await orig_execute(session, command)
         except Exception as e:
             return error_response(command.id, str(e))
         finally:
             if active_counter is not None:
                 active_counter[sess] -= 1
 
-    monkeypatch.setattr(server_mod, "execute_command", _spy_execute)
+    monkeypatch.setattr(registry_mod, "execute_command", _spy_execute)
 
 
 class TestFlockSingleDaemon:
@@ -424,10 +537,11 @@ class TestAsyncUnixServer:
             path: str | None = None,
             *,
             backlog: int = 100,
+            limit: int = 65536,
         ) -> asyncio.Server:
             recorded_backlogs.append(backlog)
             return await orig_start_unix_server(
-                client_connected_cb, path=path, backlog=backlog
+                client_connected_cb, path=path, backlog=backlog, limit=limit
             )
 
         monkeypatch.setattr(asyncio, "start_unix_server", _spy_start_unix_server)
@@ -470,9 +584,8 @@ class TestAsyncUnixServer:
         assert os.path.exists(server.lock_path)
 
     async def test_idle_timeout_shuts_down_server_when_no_browser_launched(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_SECONDS", 0.01)
         server = _tmp_server(tmp_path, timeout_s=0)
         task = asyncio.create_task(server.serve(install_signals=False))
 
@@ -490,7 +603,7 @@ class TestAsyncUnixServer:
         max_concurrent: dict[str, int] = {}
         _install_fake_browser_ops(
             monkeypatch,
-            blocked_launch_sessions={"default"},
+            blocked_launch_browsers={"default"},
             active_counter=active_counter,
             max_concurrent_by_session=max_concurrent,
             launch_counts=launch_counts,
@@ -590,7 +703,10 @@ class TestAsyncUnixServer:
             )
             assert isinstance(sess_resp, OkResponse)
             assert sess_resp.data is not None
-            assert sess_resp.data.sessions == ["fast", "slow"]
+            assert sess_resp.data.sessions == [
+                SessionInfo(name="fast", browser="fast", shared=False),
+                SessionInfo(name="slow", browser="slow", shared=False),
+            ]
 
             # Run a slow command on 'slow' and a fast command on 'fast' concurrently;
             # 'fast' must complete well before 'slow' finishes.
@@ -628,7 +744,6 @@ class TestAsyncUnixServer:
     async def test_per_session_idle_timeout_closes_only_idle_session(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_SECONDS", 0.02)
         _install_fake_browser_ops(monkeypatch)
 
         server = _tmp_server(tmp_path, timeout_s=60.0)
@@ -663,7 +778,9 @@ class TestAsyncUnixServer:
             )
             assert isinstance(sess_resp, OkResponse)
             assert sess_resp.data is not None
-            assert sess_resp.data.sessions == ["keeper"]
+            assert sess_resp.data.sessions == [
+                SessionInfo(name="keeper", browser="keeper", shared=False)
+            ]
 
             # Commands on keeper still succeed.
             url_resp = await _send_async_command(
@@ -682,7 +799,7 @@ class TestAsyncUnixServer:
     async def test_failed_launch_rolls_back_and_retry_succeeds(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _install_fake_browser_ops(monkeypatch, fail_once_sessions={"flaky"})
+        _install_fake_browser_ops(monkeypatch, fail_once_browsers={"flaky"})
 
         server = _tmp_server(tmp_path)
         task = asyncio.create_task(server.serve(install_signals=False))
@@ -759,7 +876,6 @@ class TestAsyncUnixServer:
     async def test_inflight_command_not_reaped_past_timeout_then_reaped_when_idle(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_SECONDS", 0.02)
         _install_fake_browser_ops(
             monkeypatch, slow_action_delay=0.2, slow_session="busy"
         )
@@ -803,7 +919,9 @@ class TestAsyncUnixServer:
             )
             assert isinstance(sess_resp, OkResponse)
             assert sess_resp.data is not None
-            assert sess_resp.data.sessions == ["keeper"]
+            assert sess_resp.data.sessions == [
+                SessionInfo(name="keeper", browser="keeper", shared=False)
+            ]
         finally:
             if not task.done():
                 _ = await _send_async_command(
@@ -811,3 +929,612 @@ class TestAsyncUnixServer:
                     {"id": "c", "action": "close", "session": "keeper", "params": {}},
                 )
             _ = await asyncio.wait_for(task, timeout=2.0)
+
+
+class TestSharedBrowsersAndTenantSessions:
+    async def test_shared_browser_auto_starts_no_phantom_tab_and_joins_peers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch_counts: dict[str, int] = {}
+        contexts: dict[str, _FakeContext] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            launch_counts=launch_counts,
+            contexts_by_browser=contexts,
+        )
+
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            r1 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://one.test"},
+                },
+            )
+            assert isinstance(r1, OkResponse)
+            assert launch_counts == {"pool": 1}
+            assert len(contexts["pool"].pages) == 1
+
+            r2 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {"url": "https://two.test"},
+                },
+            )
+            assert isinstance(r2, OkResponse)
+            assert launch_counts == {"pool": 1}
+            assert len(contexts["pool"].pages) == 2
+
+            # Each Tenant Session sees only its own Tab.
+            t1 = await _send_async_command(
+                server.socket_path,
+                {"id": "t1", "action": "tabs", "session": "w1", "params": {}},
+            )
+            t2 = await _send_async_command(
+                server.socket_path,
+                {"id": "t2", "action": "tabs", "session": "w2", "params": {}},
+            )
+            assert isinstance(t1, OkResponse) and t1.data is not None
+            assert isinstance(t2, OkResponse) and t2.data is not None
+            assert t1.data.tabs is not None and [t["url"] for t in t1.data.tabs] == [
+                "https://one.test"
+            ]
+            assert t2.data.tabs is not None and [t["url"] for t in t2.data.tabs] == [
+                "https://two.test"
+            ]
+
+            ls = await _send_async_command(
+                server.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+            )
+            assert isinstance(ls, OkResponse) and ls.data is not None
+            assert ls.data.sessions == [
+                SessionInfo(name="w1", browser="pool", shared=True),
+                SessionInfo(name="w2", browser="pool", shared=True),
+            ]
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c1", "action": "close", "session": "w1", "params": {}},
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c2", "action": "close", "session": "w2", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_flat_namespace_collisions_and_share_conflicts_fail_loudly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_browser_ops(monkeypatch)
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            # 1. --share x --session x fails immediately.
+            same = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "c1",
+                    "action": "open",
+                    "session": "x",
+                    "share": "x",
+                    "params": {"url": "https://x.test"},
+                },
+            )
+            assert isinstance(same, ErrorResponse)
+            assert "same name" in same.error
+
+            # Start Standalone 'solo' and Shared Browser 'pool' with Tenant 'w1'.
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "os",
+                    "action": "open",
+                    "session": "solo",
+                    "params": {"url": "https://solo.test"},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1.test"},
+                },
+            )
+
+            # 2. Cannot --share an active Standalone Session.
+            err_join_solo = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "c2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "solo",
+                    "params": {"url": "https://x.test"},
+                },
+            )
+            assert isinstance(err_join_solo, ErrorResponse)
+            assert "Standalone Session" in err_join_solo.error
+
+            # 3. Cannot attach an active Standalone Session to a Shared Browser.
+            err_solo_share = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "c3",
+                    "action": "open",
+                    "session": "solo",
+                    "share": "pool",
+                    "params": {"url": "https://x.test"},
+                },
+            )
+            assert isinstance(err_solo_share, ErrorResponse)
+            assert "Standalone Session" in err_solo_share.error
+
+            # 4. Cannot use active Shared Browser name as --session.
+            err_sess_pool = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "c4",
+                    "action": "open",
+                    "session": "pool",
+                    "params": {"url": "https://x.test"},
+                },
+            )
+            assert isinstance(err_sess_pool, ErrorResponse)
+            assert "Shared Browser" in err_sess_pool.error
+
+            # 5. Cannot use active Tenant Session name as --share.
+            err_share_w1 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "c5",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "w1",
+                    "params": {"url": "https://x.test"},
+                },
+            )
+            assert isinstance(err_share_w1, ErrorResponse)
+            assert "Tenant Session" in err_share_w1.error
+
+            # 6. Cannot rebind active Tenant Session to a different Shared Browser.
+            err_rebind = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "c6",
+                    "action": "url",
+                    "session": "w1",
+                    "share": "other",
+                    "params": {},
+                },
+            )
+            assert isinstance(err_rebind, ErrorResponse)
+            assert "already attached to Shared Browser 'pool'" in err_rebind.error
+
+            # Repeating --share is a no-op; omitting routes via daemon memory.
+            ok_repeat = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "r_rep",
+                    "action": "url",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {},
+                },
+            )
+            ok_omitted = await _send_async_command(
+                server.socket_path,
+                {"id": "r_omit", "action": "url", "session": "w1", "params": {}},
+            )
+            assert isinstance(ok_repeat, OkResponse)
+            assert isinstance(ok_omitted, OkResponse)
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cs", "action": "close", "session": "solo", "params": {}},
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cw", "action": "close", "session": "w1", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_pageless_commands_and_failed_shared_open_do_not_leak(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch_counts: dict[str, int] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            fail_once_browsers={"pool"},
+            launch_counts=launch_counts,
+        )
+
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            # Non-open on inactive Tenant Session fails loudly without leaking state.
+            for action in ("url", "tabs", "cookies"):
+                r = await _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": f"bad_{action}",
+                        "action": action,
+                        "session": "ghost",
+                        "share": "pool",
+                        "params": {},
+                    },
+                )
+                assert isinstance(r, ErrorResponse)
+            assert launch_counts == {}
+            assert server.registry._sessions == {}
+            assert server.registry._shared_browsers == {}
+
+            # Open with empty URL fails before launching or leaving empty state.
+            empty_url = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "empty",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": ""},
+                },
+            )
+            assert isinstance(empty_url, ErrorResponse)
+            assert server.registry._sessions == {}
+            assert server.registry._shared_browsers == {}
+
+            # Failed launch rolls back w1 and pool cleanly so retry succeeds.
+            fail_open = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "f1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://retry.test"},
+                },
+            )
+            assert isinstance(fail_open, ErrorResponse)
+            assert server.registry._sessions == {}
+            assert server.registry._shared_browsers == {}
+
+            ok_open = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "f2",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://retry.test"},
+                },
+            )
+            assert isinstance(ok_open, OkResponse)
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c", "action": "close", "session": "w1", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_teardown_close_close_tab_last_and_idle_timeout_on_shared_browser(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        browser_closes: dict[str, int] = {}
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            browser_closes=browser_closes,
+            pages_by_session=pages_by_session,
+        )
+
+        server = _tmp_server(tmp_path, timeout_s=60.0)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1.test", "timeout": 60.0},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {"url": "https://w2.test", "timeout": 60.0},
+                },
+            )
+
+            # 1. Closing w1 removes only w1's tab; Shared Browser stays open.
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cw1", "action": "close", "session": "w1", "params": {}},
+            )
+            assert pages_by_session["w1"][0].closed is True
+            assert pages_by_session["w2"][0].closed is False
+            assert browser_closes == {}
+            assert not task.done()
+
+            # 2. w1 name is reusable; close-tab on w1's last tab removes w1 cleanly.
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow1b",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1b.test", "timeout": 60.0},
+                },
+            )
+            ct = await _send_async_command(
+                server.socket_path,
+                {"id": "ct1", "action": "close-tab", "session": "w1", "params": {}},
+            )
+            assert isinstance(ct, OkResponse)
+            assert pages_by_session["w1"][1].closed is True
+            assert pages_by_session["w2"][0].closed is False
+            assert browser_closes == {}
+
+            # 3. Idle timeout on 'short' reaps only 'short' while 'w2' stays active.
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "oshort",
+                    "action": "open",
+                    "session": "short",
+                    "share": "pool",
+                    "params": {"url": "https://short.test", "timeout": 0.05},
+                },
+            )
+            await asyncio.sleep(0.15)
+            assert pages_by_session["short"][0].closed is True
+            assert pages_by_session["w2"][0].closed is False
+            assert browser_closes == {}
+
+            ls = await _send_async_command(
+                server.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+            )
+            assert isinstance(ls, OkResponse) and ls.data is not None
+            assert ls.data.sessions == [
+                SessionInfo(name="w2", browser="pool", shared=True)
+            ]
+
+            # 4. Closing the last Tenant Session closes the Shared Browser & daemon.
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cw2", "action": "close", "session": "w2", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+            assert browser_closes == {"pool": 1}
+        finally:
+            if not task.done():
+                server._request_shutdown("test cleanup")
+                _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_concurrent_tenant_sessions_on_shared_browser_do_not_block(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_browser_ops(
+            monkeypatch, slow_action_delay=0.25, slow_session="w_slow"
+        )
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o1",
+                    "action": "open",
+                    "session": "w_slow",
+                    "share": "pool",
+                    "params": {"url": "https://slow.test"},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o2",
+                    "action": "open",
+                    "session": "w_fast",
+                    "share": "pool",
+                    "params": {"url": "https://fast.test"},
+                },
+            )
+
+            completion_order: list[str] = []
+
+            async def _run(sess: str) -> Response:
+                resp = await _send_async_command(
+                    server.socket_path,
+                    {"id": sess, "action": "url", "session": sess, "params": {}},
+                )
+                completion_order.append(sess)
+                return resp
+
+            t_slow = asyncio.create_task(_run("w_slow"))
+            await asyncio.sleep(0.02)
+            t_fast = asyncio.create_task(_run("w_fast"))
+
+            res_fast, res_slow = await asyncio.gather(t_fast, t_slow)
+            assert isinstance(res_fast, OkResponse)
+            assert isinstance(res_slow, OkResponse)
+            assert completion_order == ["w_fast", "w_slow"]
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c1", "action": "close", "session": "w_slow", "params": {}},
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c2", "action": "close", "session": "w_fast", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_reattach_during_last_tenant_close_does_not_race(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch_counts: dict[str, int] = {}
+        browser_closes: dict[str, int] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            launch_counts=launch_counts,
+            browser_closes=browser_closes,
+        )
+
+        orig_close = BrowserRuntime.close
+        closing_started = asyncio.Event()
+        allow_close_finish = asyncio.Event()
+
+        async def _slow_close(self: BrowserRuntime) -> None:
+            async with self._launch_lock:
+                closing_started.set()
+                _ = await allow_close_finish.wait()
+                was_running = self._camoufox is not None
+                self._camoufox = None
+                self._context = None
+                self._launch_config = None
+                if was_running:
+                    browser_closes[self.browser_id] = (
+                        browser_closes.get(self.browser_id, 0) + 1
+                    )
+
+        del orig_close
+
+        monkeypatch.setattr(BrowserRuntime, "close", _slow_close)
+
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1.test"},
+                },
+            )
+
+            close_task = asyncio.create_task(
+                _send_async_command(
+                    server.socket_path,
+                    {"id": "c1", "action": "close", "session": "w1", "params": {}},
+                )
+            )
+            _ = await closing_started.wait()
+
+            # w2 opens on the same Shared Browser while w1 is still closing it;
+            # Shared Browser entry must remain reserved until close() completes.
+            open_w2_task = asyncio.create_task(
+                _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": "o2",
+                        "action": "open",
+                        "session": "w2",
+                        "share": "pool",
+                        "params": {"url": "https://w2.test"},
+                    },
+                )
+            )
+            await asyncio.sleep(0.03)
+            assert not open_w2_task.done()
+
+            allow_close_finish.set()
+            r_close, r_open_w2 = await asyncio.gather(close_task, open_w2_task)
+            assert isinstance(r_close, OkResponse)
+            assert isinstance(r_open_w2, OkResponse)
+            assert not task.done()
+            assert launch_counts == {"pool": 2}
+            assert browser_closes == {"pool": 1}
+
+            ls = await _send_async_command(
+                server.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+            )
+            assert isinstance(ls, OkResponse) and ls.data is not None
+            assert ls.data.sessions == [
+                SessionInfo(name="w2", browser="pool", shared=True)
+            ]
+        finally:
+            allow_close_finish.set()
+            if not task.done():
+                _ = await _send_async_command(
+                    server.socket_path,
+                    {"id": "cw2", "action": "close", "session": "w2", "params": {}},
+                )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+
+class TestDaemonRuntimeGuard:
+    def test_contention_raises_without_touching_winner_files_and_keeps_lock(
+        self, tmp_path: Path
+    ) -> None:
+        paths = resolve_runtime_paths(str(tmp_path))
+        with DaemonRuntimeGuard(paths):
+            assert os.path.exists(paths.lock_path)
+            assert os.path.exists(paths.pid_path)
+            pid_inode = os.stat(paths.pid_path).st_ino
+
+            with (
+                pytest.raises(DaemonAlreadyRunningError) as exc_info,
+                DaemonRuntimeGuard(paths),
+            ):
+                pass
+
+            assert exc_info.value.lock_path == paths.lock_path
+            assert exc_info.value.existing_pid == str(os.getpid())
+            assert os.stat(paths.pid_path).st_ino == pid_inode
+
+        assert not os.path.exists(paths.pid_path)
+        assert os.path.exists(paths.lock_path)
+
+
+class TestIdleTimer:
+    async def test_generation_cancellation_prevents_already_queued_callback(
+        self,
+    ) -> None:
+        fired: list[int] = []
+        timer = IdleTimer(0.0, fired.append)
+
+        gen1 = timer.arm()
+        # Cancel immediately after scheduling on the loop: even once call_later(0)
+        # runs on the next tick, the generation mismatch must suppress it.
+        timer.cancel()
+        assert gen1 != timer.generation
+        await asyncio.sleep(0.01)
+        assert fired == []
+
+        gen2 = timer.arm()
+        await asyncio.sleep(0.01)
+        assert fired == [gen2]

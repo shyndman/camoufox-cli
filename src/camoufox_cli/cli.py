@@ -5,12 +5,12 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import logging
-import os
 import sys
 import time
 from typing import Annotated, NoReturn, cast
 
 import typer
+from pydantic import ValidationError
 
 from . import operations as ops
 from .models import (
@@ -63,7 +63,6 @@ from .models import (
 from .types import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_RUNTIME_DIR,
-    DEFAULT_SESSION,
     Flags,
     Tab,
 )
@@ -89,13 +88,33 @@ def _version_callback(value: bool) -> None:
     raise typer.Exit()
 
 
+def _format_flag_error(exc: ValidationError | ValueError) -> str:
+    """Extract a clean single-line CLI error message from flag validation."""
+    if isinstance(exc, ValidationError):
+        raw_msg = exc.errors()[0]["msg"]
+        return raw_msg.removeprefix("Value error, ")
+    return str(exc)
+
+
 @app.callback()
 def global_options(
     ctx: typer.Context,
     session: Annotated[
-        str,
-        typer.Option("--session", help="Session name; isolates Browser and Tabs."),
-    ] = DEFAULT_SESSION,
+        str | None,
+        typer.Option(
+            "--session", help="Session name; isolates Tabs, refs, and history."
+        ),
+    ] = None,
+    share: Annotated[
+        str | None,
+        typer.Option(
+            "--share",
+            help=(
+                "Shared Browser name to attach this Tenant Session to "
+                "(requires --session)."
+            ),
+        ),
+    ] = None,
     runtime_dir: Annotated[
         str,
         typer.Option(
@@ -167,42 +186,34 @@ def global_options(
         ),
     ] = False,
 ) -> None:
-    """Anti-detect browser CLI & Skills for AI agents, powered by Camoufox."""
-    if clone_from is not None:
-        clone_src: str | None = ops.get_profile_path(clone_from)
-        if not os.path.isdir(clone_src):
-            print(f"Error: no persistent profile named '{clone_from}'", file=sys.stderr)
-            raise typer.Exit(1)
-        if persistent or user_data_dir is not None:
-            print(
-                "Error: --clone-from conflicts with --persistent/--user-data-dir",
-                file=sys.stderr,
-            )
-            raise typer.Exit(1)
-        resolved: str | None = None
-    else:
-        clone_src = None
-        if user_data_dir is not None:
-            resolved = user_data_dir
-        elif persistent:
-            resolved = ops.get_profile_path(session)
-        else:
-            resolved = None
-    ctx.obj = Flags(
-        session=session,
-        runtime_dir=runtime_dir,
-        headed=headed,
-        timeout=timeout,
-        json=json_output,
-        persistent=resolved,
-        proxy=proxy,
-        geoip=geoip,
-        locale=locale,
-        clone_from=clone_src,
-    )
+    """Anti-detect browser CLI & Skills for AI agents, powered by Camoufox.
+
+    Delegates cross-flag validation and profile path resolution to ``Flags``
+    so option ordering on the command line never changes validation behavior.
+    """
+    try:
+        ctx.obj = Flags.from_cli_options(
+            session=session,
+            share=share,
+            runtime_dir=runtime_dir,
+            headed=headed,
+            timeout=timeout,
+            json_output=json_output,
+            persistent=persistent,
+            user_data_dir=user_data_dir,
+            proxy=proxy,
+            geoip=geoip,
+            locale=locale,
+            clone_from=clone_from,
+            resolve_profile_path=ops.get_profile_path,
+        )
+    except (ValidationError, ValueError) as e:
+        print(f"Error: {_format_flag_error(e)}", file=sys.stderr)
+        raise typer.Exit(1) from e
 
 
 def _abort_on_response_error(e: ops.ResponseError) -> NoReturn:
+    """Fail immediately when the daemon reply fails after command delivery."""
     # Command was already delivered; the daemon may have executed it.
     # Retrying would re-run a possibly non-idempotent action.
     print(
@@ -214,15 +225,16 @@ def _abort_on_response_error(e: ops.ResponseError) -> NoReturn:
 
 
 def _run(ctx: typer.Context, command: SessionCommand) -> None:
+    """Attach routing metadata from ``Flags``, ensure the daemon, and send a command."""
     f = cast(Flags, ctx.obj)
-    cmd = command.model_copy(update={"session": f.session})
+    cmd = command.model_copy(update={"session": f.session, "share": f.share})
     ops.ensure_daemon(f.runtime_dir)
     sock = ops.get_socket_path(f.runtime_dir)
     last_err = ""
     for attempt in range(CLI_CONNECT_MAX_ATTEMPTS):
         try:
             response = ops.send_command(sock, cmd)
-            print_response(response, f.json)
+            print_response(response, f.json_output)
             return
         except ops.ResponseError as e:
             _abort_on_response_error(e)
@@ -601,40 +613,57 @@ def sessions(
 ) -> None:
     """List active sessions, or persistent profiles with --persistent."""
     f = cast(Flags, ctx.obj)
+    if persistent:
+        _print_persistent_profiles(f.json_output)
+        return
+
     try:
-        names = (
-            ops.list_persistent_sessions()
-            if persistent
-            else ops.list_sessions(f.runtime_dir)
-        )
+        active = ops.list_sessions(f.runtime_dir)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         raise typer.Exit(1) from e
 
-    if f.json:
+    if f.json_output:
+        print(json.dumps([s.model_dump() for s in active], indent=2))
+    elif not active:
+        print("No active sessions.")
+    else:
+        for s in active:
+            print(f"{s.name} (browser: {s.browser})" if s.shared else s.name)
+
+
+def _print_persistent_profiles(json_mode: bool) -> None:
+    try:
+        names = ops.list_persistent_sessions()
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        raise typer.Exit(1) from e
+
+    if json_mode:
         print(json.dumps(names, indent=2))
     elif not names:
-        print("No persistent profiles." if persistent else "No active sessions.")
+        print("No persistent profiles.")
     else:
-        if persistent:
-            print(f"From {ops.PROFILES_DIR}/:\n")
+        print(f"From {ops.PROFILES_DIR}/:\n")
         for s in names:
-            print(f"  {s}" if persistent else s)
+            print(f"  {s}")
 
 
 @app.command()
 def close(ctx: typer.Context) -> None:
-    """Close the current session's Browser."""
+    """Close the current Session (and its Browser if no Sessions remain)."""
     f = cast(Flags, ctx.obj)
     sock = ops.get_socket_path(f.runtime_dir)
-    cmd = CloseCommand(id="r1", session=f.session)
+    cmd = CloseCommand(id="r1", session=f.session, share=f.share)
     try:
         response = ops.send_command(sock, cmd)
-        print_response(response, f.json)
+        print_response(response, f.json_output)
     except ops.ResponseError as e:
         _abort_on_response_error(e)
     except OSError:
-        print_response(OkResponse(id="r1", data=ResponseData(closed=True)), f.json)
+        print_response(
+            OkResponse(id="r1", data=ResponseData(closed=True)), f.json_output
+        )
 
 
 # ---------------------------------------------------------------------------

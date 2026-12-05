@@ -1,4 +1,4 @@
-"""Browser manager: launches and manages a Camoufox Browser."""
+"""Browser runtime: launches and owns a single Camoufox Browser process and context."""
 
 from __future__ import annotations
 
@@ -14,15 +14,10 @@ from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import Browser, BrowserContext, Page
 
 from .identity import load_or_create, to_launch_kwargs
-from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .proxy import parse_proxy_settings
-from .refs import RefRegistry
-from .snapshots import SnapshotStore
-from .types import DEFAULT_SESSION, BrowserLaunchConfig, ProxySettings, Tab
+from .types import DEFAULT_SESSION, BrowserLaunchConfig, ProxySettings
 
 logger = logging.getLogger(__name__)
-
-_MAX_HISTORY = 200
 
 # Firefox's profile-in-use markers. `lock` is a symlink to "<ip>:+<pid>" that
 # never resolves to a real path, and both files are meaningless outside the
@@ -79,35 +74,31 @@ async def _resolve_initial_context_page(
         page = pages[0] if pages else await result.new_page()
         return _InitialPage(context=result, page=page)
 
-    page = await result.new_page()
-    return _InitialPage(context=page.context, page=page)
+    # Create one explicit BrowserContext in non-persistent mode so multiple Tabs
+    # share cookies/storage and closing the initial Tab does not close the context.
+    context = await result.new_context()
+    page = await context.new_page()
+    return _InitialPage(context=context, page=page)
 
 
-class BrowserManager:
-    """Manages the lifecycle, Tabs, refs, and history of a single Browser."""
-
-    session: str = DEFAULT_SESSION
-    browser_id: str = DEFAULT_SESSION
+class BrowserRuntime:
+    """Manages the process, BrowserContext, and profile lifecycle of one Browser."""
 
     def __init__(
         self,
+        *,
+        browser_id: str = DEFAULT_SESSION,
+        shared: bool = False,
         persistent: str | None = None,
         proxy: str | None = None,
         geoip: bool = True,
         locale: str | None = None,
         clone_from: str | None = None,
-        session: str | None = None,
-        browser_id: str | None = None,
-        settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
-    ):
-        self.session = session or DEFAULT_SESSION
-        self.browser_id = browser_id or self.session
+    ) -> None:
+        self.browser_id: str = browser_id
+        self.shared: bool = shared
         self._camoufox: AsyncCamoufox | None = None
         self._context: BrowserContext | None = None
-        self._page: Page | None = None
-        self.refs: RefRegistry = RefRegistry()
-        self.snapshots: SnapshotStore = SnapshotStore(session=session)
-        self.settle_config: SettleConfig = settle_config
         self._default_config: BrowserLaunchConfig = BrowserLaunchConfig(
             persistent=persistent,
             proxy=proxy,
@@ -118,27 +109,29 @@ class BrowserManager:
         self._launch_config: BrowserLaunchConfig | None = None
         self._ephemeral_dir: str | None = None
         self._launch_lock: asyncio.Lock = asyncio.Lock()
-        # Camoufox spoofs history API for anti-fingerprinting,
-        # so we track navigation history ourselves.
-        self._history: list[str] = []
-        self._history_index: int = -1
 
-    async def launch(
+    async def open_initial_or_new_tab(
         self, config: BrowserLaunchConfig | None = None, *, headless: bool = True
-    ) -> None:
-        """Launch the Browser once, serializing concurrent launch attempts."""
+    ) -> Page:
+        """Launch the Browser if stopped and return the initial Tab, else open a Tab."""
         async with self._launch_lock:
-            if self._camoufox is not None:
-                return
+            if self._camoufox is None:
+                effective = (
+                    config
+                    if config is not None
+                    else replace(self._default_config, headless=headless)
+                )
+                return await self._launch_unlocked(effective)
 
-            effective = (
-                config
-                if config is not None
-                else replace(self._default_config, headless=headless)
+            page = await self.get_context().new_page()
+            logger.info(
+                "Opened new Tab in Browser browser=%s shared=%s",
+                self.browser_id,
+                self.shared,
             )
-            await self._launch_unlocked(effective)
+            return page
 
-    async def _launch_unlocked(self, config: BrowserLaunchConfig) -> None:
+    async def _launch_unlocked(self, config: BrowserLaunchConfig) -> Page:
         _ensure_browser_installed()
         _validate_launch_config(config)
 
@@ -153,10 +146,10 @@ class BrowserManager:
             kwargs = await self._build_launch_kwargs(config, profile_dir=profile_dir)
 
             logger.info(
-                "Launching Browser session=%s browser=%s "
+                "Launching Browser browser=%s shared=%s "
                 + "(headless=%s, persistent=%s, cloned=%s)",
-                self.session,
                 self.browser_id,
+                self.shared,
                 config.headless,
                 bool(config.persistent),
                 config.clone_from is not None,
@@ -168,21 +161,21 @@ class BrowserManager:
             initial = await _resolve_initial_context_page(result)
             self._camoufox = camoufox
             self._context = initial.context
-            self._page = initial.page
             self._launch_config = config
             logger.info(
-                "Browser launched session=%s browser=%s (headless=%s, persistent=%s)",
-                self.session,
+                "Browser launched browser=%s shared=%s (headless=%s, persistent=%s)",
                 self.browser_id,
+                self.shared,
                 config.headless,
                 bool(profile_dir),
             )
+            return initial.page
         except Exception:
             logger.warning(
-                "Browser launch failed for session=%s browser=%s; "
+                "Browser launch failed for browser=%s shared=%s; "
                 + "rolling back partial state",
-                self.session,
                 self.browser_id,
+                self.shared,
                 exc_info=True,
             )
             await self._rollback_launch(camoufox if entered else None)
@@ -191,19 +184,20 @@ class BrowserManager:
     async def _prepare_clone_dir(self, clone_from: str) -> str:
         ephemeral_dir = tempfile.mkdtemp(prefix=CLONE_DIR_PREFIX)
         self._ephemeral_dir = ephemeral_dir
+
         logger.info(
-            "Cloning profile %s -> %s for session=%s browser=%s",
+            "Cloning profile %s -> %s for browser=%s shared=%s",
             clone_from,
             ephemeral_dir,
-            self.session,
             self.browser_id,
+            self.shared,
         )
         await asyncio.to_thread(_clone_profile_dir, clone_from, ephemeral_dir)
         logger.info(
-            "Cloned profile to %s for session=%s browser=%s",
+            "Cloned profile to %s for browser=%s shared=%s",
             ephemeral_dir,
-            self.session,
             self.browser_id,
+            self.shared,
         )
         return ephemeral_dir
 
@@ -245,36 +239,28 @@ class BrowserManager:
         camoufox: AsyncCamoufox | None,
         *,
         teardown_reason: str,
-        clear_snapshots: bool,
     ) -> None:
         if camoufox is not None:
             try:
                 _ = await camoufox.__aexit__(None, None, None)
             except Exception:
                 logger.warning(
-                    "Error closing Browser during %s (session=%s browser=%s)",
+                    "Error closing Browser during %s (browser=%s shared=%s)",
                     teardown_reason,
-                    self.session,
                     self.browser_id,
+                    self.shared,
                     exc_info=True,
                 )
 
         self._camoufox = None
         self._context = None
-        self._page = None
         self._launch_config = None
-        self._history.clear()
-        self._history_index = -1
-        self.refs.clear()
         self._cleanup_ephemeral_dir()
-        if clear_snapshots:
-            self.snapshots.cleanup()
 
     async def _rollback_launch(self, camoufox: AsyncCamoufox | None) -> None:
         await self._teardown_browser(
             camoufox,
             teardown_reason="launch rollback",
-            clear_snapshots=False,
         )
 
     def _cleanup_ephemeral_dir(self) -> None:
@@ -283,136 +269,17 @@ class BrowserManager:
             shutil.rmtree(path, ignore_errors=True)
             self._ephemeral_dir = None
             logger.info(
-                "Removed ephemeral clone dir %s for session=%s browser=%s",
+                "Removed ephemeral clone dir %s for browser=%s shared=%s",
                 path,
-                self.session,
                 self.browser_id,
+                self.shared,
             )
 
-    def get_page(self) -> Page:
-        if self._page is None:
-            raise RuntimeError("Browser not launched. Send 'open' command first.")
-        return self._page
-
     def get_context(self) -> BrowserContext:
+        """Return the BrowserContext, or raise if the Browser has not launched."""
         if self._context is None:
             raise RuntimeError("Browser not launched. Send 'open' command first.")
         return self._context
-
-    async def get_tabs(self) -> list[Tab]:
-        ctx = self.get_context()
-        tabs: list[Tab] = []
-        for i, p in enumerate(ctx.pages):
-            tabs.append(
-                {
-                    "index": i,
-                    "url": p.url,
-                    "title": await p.title(),
-                    "active": p is self._page,
-                }
-            )
-        return tabs
-
-    async def switch_to_tab(self, index: int) -> Page:
-        ctx = self.get_context()
-        pages = ctx.pages
-        if index < 0 or index >= len(pages):
-            raise IndexError(f"Tab index {index} out of range (0-{len(pages) - 1})")
-
-        self._page = pages[index]
-        await self._page.bring_to_front()
-
-        logger.info(
-            "Switched to tab %d (%s) session=%s browser=%s",
-            index,
-            self._page.url,
-            self.session,
-            self.browser_id,
-        )
-        return self._page
-
-    async def close_current_tab(self) -> None:
-        ctx = self.get_context()
-        pages = ctx.pages
-        if len(pages) <= 1:
-            raise RuntimeError(
-                "Cannot close the last tab. Use 'close' to shut down the browser."
-            )
-
-        current = self._page
-        if current in pages:
-            # Switch to a neighbor, then close the active tab.
-            idx = pages.index(current)
-            new_idx = idx - 1 if idx > 0 else 1
-            self._page = pages[new_idx]
-
-            await self._page.bring_to_front()
-            await current.close()
-
-            logger.info(
-                "Closed tab %d; active tab is now %s (session=%s browser=%s)",
-                idx,
-                self._page.url,
-                self.session,
-                self.browser_id,
-            )
-        else:
-            # Active tab was closed externally (e.g. a popup called
-            # window.close()); it is already gone, so just promote a survivor.
-            self._page = pages[-1]
-            await self._page.bring_to_front()
-
-            logger.info(
-                "Promoted surviving tab %s after external close "
-                + "(session=%s browser=%s)",
-                self._page.url,
-                self.session,
-                self.browser_id,
-            )
-
-    def push_history(self, url: str) -> None:
-        """Record a URL in our navigation history."""
-        # Truncate forward history when navigating to a new page
-        self._history = self._history[: self._history_index + 1]
-        self._history.append(url)
-        # Cap history to avoid unbounded growth in long-lived daemons.
-        if len(self._history) > _MAX_HISTORY:
-            self._history = self._history[-_MAX_HISTORY:]
-        self._history_index = len(self._history) - 1
-
-    async def go_back(self) -> str | None:
-        """Go back in history. Returns the URL or None if at start."""
-        if self._history_index <= 0:
-            return None
-
-        self._history_index -= 1
-        url = self._history[self._history_index]
-        _ = await self.get_page().goto(url, wait_until="domcontentloaded")
-
-        logger.info(
-            "Navigated back to %s (session=%s browser=%s)",
-            url,
-            self.session,
-            self.browser_id,
-        )
-        return url
-
-    async def go_forward(self) -> str | None:
-        """Go forward in history. Returns the URL or None if at end."""
-        if self._history_index >= len(self._history) - 1:
-            return None
-
-        self._history_index += 1
-        url = self._history[self._history_index]
-        _ = await self.get_page().goto(url, wait_until="domcontentloaded")
-
-        logger.info(
-            "Navigated forward to %s (session=%s browser=%s)",
-            url,
-            self.session,
-            self.browser_id,
-        )
-        return url
 
     async def close(self) -> None:
         """Close the Browser, delete any ephemeral clone dir, and clear state."""
@@ -421,18 +288,17 @@ class BrowserManager:
             await self._teardown_browser(
                 self._camoufox,
                 teardown_reason="close",
-                clear_snapshots=True,
             )
             if was_running:
                 logger.info(
-                    "Browser closed session=%s browser=%s",
-                    self.session,
+                    "Browser closed browser=%s shared=%s",
                     self.browser_id,
+                    self.shared,
                 )
 
     @property
     def is_running(self) -> bool:
-        return self._camoufox is not None
+        return self._camoufox is not None and self._context is not None
 
     @property
     def launch_config(self) -> BrowserLaunchConfig | None:
