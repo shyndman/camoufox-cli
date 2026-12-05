@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast, override
 
@@ -17,11 +18,40 @@ from camoufox_cli.types import BrowserLaunchConfig, ProxySettings
 
 
 class FakePage:
-    def __init__(self, url: str, title: str = "Title") -> None:
+    def __init__(
+        self,
+        url: str,
+        title: str = "Title",
+        *,
+        context: "FakeContext | None" = None,
+    ) -> None:
         self.url: str = url
         self._title: str = title
+        self._context: FakeContext | None = context
         self.closed: bool = False
         self.brought_to_front: int = 0
+        self._listeners: dict[str, list[Callable[[Page], object]]] = {}
+
+    def on(self, event: str, fn: Callable[[Page], object]) -> None:
+        self._listeners.setdefault(event, []).append(fn)
+
+    def remove_listener(self, event: str, fn: Callable[[Page], object]) -> None:
+        listeners = self._listeners.get(event)
+        if listeners and fn in listeners:
+            listeners.remove(fn)
+
+    def emit_popup(self, popup: "FakePage") -> None:
+        if self._context is not None and popup not in self._context._pages:
+            self._context._pages.append(popup)
+        for fn in list(self._listeners.get("popup", [])):
+            _ = fn(cast(Page, cast(object, popup)))
+
+    def emit_close(self) -> None:
+        self.closed = True
+        if self._context is not None and self in self._context._pages:
+            self._context._pages.remove(self)
+        for fn in list(self._listeners.get("close", [])):
+            _ = fn(cast(Page, cast(object, self)))
 
     async def title(self) -> str:
         return self._title
@@ -30,7 +60,7 @@ class FakePage:
         self.brought_to_front += 1
 
     async def close(self) -> None:
-        self.closed = True
+        self.emit_close()
 
 
 class FakeContext:
@@ -447,3 +477,199 @@ class TestSessionHistoryAndTabSignature:
         assert session._history == []
         assert session._history_index == -1
         assert session._last_tab_sig is None
+
+
+def _make_shared_session_pair(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_last_tab_closed: Callable[[Session], None] | None = None,
+) -> tuple[FakeContext, Session, FakePage, Session, FakePage]:
+    """Create two Tenant Sessions on one Shared Browser wired via ``ensure_tab``."""
+    ctx = FakeContext([])
+    runtime = BrowserRuntime(browser_id="pool", shared=True)
+    runtime._camoufox = cast(AsyncCamoufox, object())
+    runtime._context = cast(BrowserContext, cast(object, ctx))
+
+    p1 = FakePage("https://w1.test", "W1", context=ctx)
+    p2 = FakePage("https://w2.test", "W2", context=ctx)
+    queued = [p1, p2]
+
+    async def _fake_open(
+        config: BrowserLaunchConfig | None = None, *, headless: bool = True
+    ) -> Page:
+        del config, headless
+        page = queued.pop(0)
+        ctx._pages.append(page)
+        return cast(Page, cast(object, page))
+
+    monkeypatch.setattr(runtime, "open_initial_or_new_tab", _fake_open)
+
+    s1 = Session(
+        name="w1",
+        browser=runtime,
+        share="pool",
+        on_last_tab_closed=on_last_tab_closed,
+    )
+    s2 = Session(
+        name="w2",
+        browser=runtime,
+        share="pool",
+        on_last_tab_closed=on_last_tab_closed,
+    )
+    return ctx, s1, p1, s2, p2
+
+
+class TestPopupAttributionAndExternalClose:
+    async def test_nested_popups_attributed_exclusively_and_logged(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ctx, s1, p1, s2, p2 = _make_shared_session_pair(monkeypatch)
+        _ = await s1.ensure_tab()
+        _ = await s2.ensure_tab()
+
+        # Baseline signatures for both Sessions before popups.
+        assert await s1.tabs_if_changed() is not None
+        assert await s2.tabs_if_changed() is not None
+
+        pop1 = FakePage("https://pop1.test", "Pop1", context=ctx)
+        pop2 = FakePage("https://pop2.test", "Pop2", context=ctx)
+
+        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+            p1.emit_popup(pop1)
+            pop1.emit_popup(pop2)
+
+        assert [t["url"] for t in await s1.get_tabs()] == [
+            "https://w1.test",
+            "https://pop1.test",
+            "https://pop2.test",
+        ]
+        assert [t["url"] for t in await s2.get_tabs()] == ["https://w2.test"]
+        assert await s2.tabs_if_changed() is None
+        assert await s1.tabs_if_changed() is not None
+        with pytest.raises(IndexError, match="out of range"):
+            _ = await s2.switch_to_tab(1)
+
+        assert "Attributed popup Tab (https://pop1.test)" in caplog.text
+        assert "Attributed popup Tab (https://pop2.test)" in caplog.text
+        assert "session=w1 browser=pool" in caplog.text
+        del p2
+
+    async def test_external_close_non_active_preserves_active_refs_and_history(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ctx, s1, p1, _s2, _p2 = _make_shared_session_pair(monkeypatch)
+        _ = await s1.ensure_tab()
+        pop1 = FakePage("https://pop1.test", "Pop1", context=ctx)
+        p1.emit_popup(pop1)
+
+        _ = s1.refs.load_from_ai_snapshot('- button "Stay" [ref=e1]')
+        s1.push_history("https://w1.test")
+        s1.push_history("https://w1.test/next")
+
+        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+            pop1.emit_close()
+
+        assert [p.url for p in s1.live_tabs()] == ["https://w1.test"]
+        assert s1.get_page() is cast(Page, cast(object, p1))
+        assert s1.refs.resolve("@e1") is not None
+        assert s1._history == ["https://w1.test", "https://w1.test/next"]
+        assert "Non-active Tab (https://pop1.test) closed externally" in caplog.text
+        assert "session=w1 browser=pool" in caplog.text
+
+    async def test_external_close_active_tab_promotes_neighbor_both_ends(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        ctx, s1, p1, _s2, _p2 = _make_shared_session_pair(monkeypatch)
+        _ = await s1.ensure_tab()
+        pop1 = FakePage("https://pop1.test", "Pop1", context=ctx)
+        pop2 = FakePage("https://pop2.test", "Pop2", context=ctx)
+        p1.emit_popup(pop1)
+        pop1.emit_popup(pop2)
+
+        # Close active index 2 -> promotes index 1 (pop1).
+        _ = await s1.switch_to_tab(2)
+        _ = s1.refs.load_from_ai_snapshot('- button "Pop2" [ref=e1]')
+        s1.push_history("https://pop2.test/sub")
+        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+            pop2.emit_close()
+
+        assert s1.get_page() is cast(Page, cast(object, pop1))
+        assert s1.refs.resolve("@e1") is None
+        assert s1._history == ["https://pop1.test"]
+        assert "Active Tab (https://pop2.test) closed externally" in caplog.text
+        assert "session=w1 browser=pool" in caplog.text
+
+        # Close active index 0 after switching to index 0 -> promotes remaining tab.
+        _ = await s1.switch_to_tab(0)
+        p1.emit_close()
+        assert s1.get_page() is cast(Page, cast(object, pop1))
+        assert [p.url for p in s1.live_tabs()] == ["https://pop1.test"]
+
+    async def test_external_close_last_tab_clears_state_and_invokes_callback(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        closed: list[Session] = []
+        _ctx, s1, p1, _s2, _p2 = _make_shared_session_pair(
+            monkeypatch, on_last_tab_closed=closed.append
+        )
+        _ = await s1.ensure_tab()
+        _ = s1.refs.load_from_ai_snapshot('- button "Go" [ref=e1]')
+        s1.push_history("https://w1.test")
+        _ = await s1.tabs_if_changed()
+
+        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+            p1.emit_close()
+
+        assert closed == [s1]
+        assert s1.has_tabs is False
+        assert s1._listened_tabs == set()
+        assert s1.refs.resolve("@e1") is None
+        assert s1._history == []
+        assert s1._last_tab_sig is None
+        assert "Last Tab (https://w1.test) closed externally" in caplog.text
+        assert "session=w1 browser=pool" in caplog.text
+
+    async def test_programmatic_closes_detach_listeners(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        closed: list[Session] = []
+        ctx, s1, p1, s2, p2 = _make_shared_session_pair(
+            monkeypatch, on_last_tab_closed=closed.append
+        )
+        _ = await s1.ensure_tab()
+        _ = await s2.ensure_tab()
+        pop1 = FakePage("https://pop1.test", "Pop1", context=ctx)
+        p1.emit_popup(pop1)
+
+        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+            # Programmatic close-tab on non-last and last Tab.
+            assert await s1.close_current_tab() is True
+            assert await s1.close_current_tab() is False
+            # Programmatic close_tabs on s2.
+            await s2.close_tabs()
+
+        assert closed == []
+        assert s1._listened_tabs == set()
+        assert s2._listened_tabs == set()
+        assert "closed externally" not in caplog.text
+        del p2
+
+    async def test_duplicate_events_and_popup_after_clear_are_ignored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx, s1, p1, _s2, _p2 = _make_shared_session_pair(monkeypatch)
+        _ = await s1.ensure_tab()
+        pop1 = FakePage("https://pop1.test", "Pop1", context=ctx)
+
+        p1.emit_popup(pop1)
+        p1.emit_popup(pop1)
+        assert len(s1.live_tabs()) == 2
+
+        pop1.emit_close()
+        pop1.emit_close()
+        assert len(s1.live_tabs()) == 1
+
+        s1.clear_local_state()
+        pop_late = FakePage("https://late.test", "Late", context=ctx)
+        p1.emit_popup(pop_late)
+        assert s1.live_tabs() == []
