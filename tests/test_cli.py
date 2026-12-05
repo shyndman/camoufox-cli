@@ -36,6 +36,7 @@ from camoufox_cli.models import (
     ScrollCommand,
     ScrollDirection,
     SelectCommand,
+    SessionInfo,
     SnapshotCommand,
     SwitchCommand,
     TabsCommand,
@@ -67,8 +68,15 @@ def _profiles_ab() -> list[str]:
     return ["a", "b"]
 
 
-def _active_live() -> list[str]:
-    return ["live"]
+def _active_live() -> list[SessionInfo]:
+    return [SessionInfo(name="live", browser="live", shared=False)]
+
+
+def _active_mixed() -> list[SessionInfo]:
+    return [
+        SessionInfo(name="solo", browser="solo", shared=False),
+        SessionInfo(name="w1", browser="team", shared=True),
+    ]
 
 
 def _profiles_empty() -> list[str]:
@@ -507,6 +515,102 @@ class TestCli:
         cmd = cap["command"]
         assert isinstance(cmd, UrlCommand)
         assert cmd.session == "s1"
+        assert cmd.share is None
+
+    # --- --share flag validation & resolution ---
+    def test_share_requires_explicit_session(self, cap: dict[str, object]):
+        result = runner.invoke(app, ["--share", "pool", "open", "https://x"])
+        assert result.exit_code == 1
+        assert "requires an explicit --session" in result.output
+        assert "command" not in cap
+
+    def test_share_rejects_same_name_as_session(self, cap: dict[str, object]):
+        result = runner.invoke(
+            app, ["--share", "pool", "--session", "pool", "open", "https://x"]
+        )
+        assert result.exit_code == 1
+        assert "same name" in result.output
+        assert "command" not in cap
+
+    def test_plain_open_defaults_session_to_default_with_no_share(
+        self, cap: dict[str, object]
+    ):
+        result = runner.invoke(app, ["open", "https://x"])
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.session == "default"
+        assert cmd.share is None
+
+    def test_share_with_session_forwarded_on_open_and_non_open(
+        self, cap: dict[str, object], tmp_path: Path
+    ):
+        result = runner.invoke(
+            app, ["--share", "team", "--session", "w1", "open", "https://x"]
+        )
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.session == "w1"
+        assert cmd.share == "team"
+
+        res_url = runner.invoke(app, ["--share", "team", "--session", "w1", "url"])
+        assert res_url.exit_code == 0
+        url_cmd = cap["command"]
+        assert isinstance(url_cmd, UrlCommand)
+        assert url_cmd.session == "w1"
+        assert url_cmd.share == "team"
+
+        res_close = runner.invoke(
+            app,
+            [
+                "--runtime-dir",
+                str(tmp_path),
+                "--share",
+                "team",
+                "--session",
+                "w1",
+                "close",
+            ],
+        )
+        assert res_close.exit_code == 0
+        close_cmd = cap["command"]
+        assert isinstance(close_cmd, CloseCommand)
+        assert close_cmd.session == "w1"
+        assert close_cmd.share == "team"
+
+    def test_share_persistent_resolves_to_shared_browser_name(
+        self, cap: dict[str, object]
+    ):
+        result = runner.invoke(
+            app,
+            ["--share", "team", "--session", "w1", "--persistent", "open", "https://x"],
+        )
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.persistent == os.path.expanduser(
+            "~/.camoufox-cli/profiles/team"
+        )
+
+    def test_share_user_data_dir_overrides_persistent(self, cap: dict[str, object]):
+        result = runner.invoke(
+            app,
+            [
+                "--share",
+                "team",
+                "--session",
+                "w1",
+                "--user-data-dir",
+                "/tmp/custom-shared",
+                "open",
+                "https://x",
+            ],
+        )
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.persistent == "/tmp/custom-shared"
 
     # --- Flag ordering: global options must precede the subcommand ---
     def test_option_after_subcommand_rejected(self, cap: dict[str, object]):
@@ -529,6 +633,22 @@ class TestCli:
         result = runner.invoke(app, ["sessions"])
         assert result.exit_code == 0
         assert result.output.split() == ["live"]
+
+    def test_sessions_annotates_tenant_sessions_human_and_json(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(ops, "list_sessions", lambda _rd="/tmp": _active_mixed())
+
+        human = runner.invoke(app, ["sessions"])
+        assert human.exit_code == 0
+        assert human.output.splitlines() == ["solo", "w1 (browser: team)"]
+
+        as_json = runner.invoke(app, ["--json", "sessions"])
+        assert as_json.exit_code == 0
+        assert json.loads(as_json.output) == [
+            {"name": "solo", "browser": "solo", "shared": False},
+            {"name": "w1", "browser": "team", "shared": True},
+        ]
 
     def test_sessions_without_daemon_prints_none_and_never_spawns(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

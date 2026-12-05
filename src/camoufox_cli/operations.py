@@ -18,6 +18,7 @@ from .models import (
     Command,
     ErrorResponse,
     Response,
+    SessionInfo,
     SessionsCommand,
     command_adapter,
     response_adapter,
@@ -158,7 +159,7 @@ def ensure_daemon(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> None:
     spawn_daemon(runtime_dir)
 
 
-def list_sessions(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> list[str]:
+def list_sessions(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> list[SessionInfo]:
     try:
         response = send_command(get_socket_path(runtime_dir), SessionsCommand(id="r1"))
     except OSError:

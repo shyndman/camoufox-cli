@@ -55,6 +55,7 @@ class SessionCommandBase(_Command):
     """Base wire envelope for Session-scoped commands."""
 
     session: str = DEFAULT_SESSION
+    share: str | None = None
 
 
 # --- Navigation ------------------------------------------------------------
@@ -346,6 +347,16 @@ command_adapter: TypeAdapter[Command] = TypeAdapter(Command)
 # ===========================================================================
 
 
+class SessionInfo(BaseModel):
+    """Wire representation of one active Session returned by ``sessions``."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    name: str
+    browser: str
+    shared: bool
+
+
 class ResponseData(BaseModel):
     """The ``data`` payload of an ok response.
 
@@ -369,7 +380,7 @@ class ResponseData(BaseModel):
     closed: bool | None = None
     count: int | None = None
     tabs: list[Tab] | None = None
-    sessions: list[str] | None = None
+    sessions: list[SessionInfo] | None = None
     cookies: list[dict[str, JsonValue]] | None = None
 
 

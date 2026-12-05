@@ -54,7 +54,7 @@ class BrowserLaunchConfig:
 
 
 class Tab(TypedDict):
-    """One open browser tab, as surfaced by ``BrowserManager.get_tabs``."""
+    """One open browser Tab, as surfaced by ``Session.get_tabs``."""
 
     index: int
     url: str
@@ -82,6 +82,7 @@ class Flags:
     """
 
     session: str = DEFAULT_SESSION
+    share: str | None = None
     runtime_dir: str = DEFAULT_RUNTIME_DIR
     headed: bool = False
     timeout: int = DEFAULT_IDLE_TIMEOUT

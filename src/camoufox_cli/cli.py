@@ -93,9 +93,21 @@ def _version_callback(value: bool) -> None:
 def global_options(
     ctx: typer.Context,
     session: Annotated[
-        str,
-        typer.Option("--session", help="Session name; isolates Browser and Tabs."),
-    ] = DEFAULT_SESSION,
+        str | None,
+        typer.Option(
+            "--session", help="Session name; isolates Tabs, refs, and history."
+        ),
+    ] = None,
+    share: Annotated[
+        str | None,
+        typer.Option(
+            "--share",
+            help=(
+                "Shared Browser name to attach this Tenant Session to "
+                "(requires --session)."
+            ),
+        ),
+    ] = None,
     runtime_dir: Annotated[
         str,
         typer.Option(
@@ -168,6 +180,18 @@ def global_options(
     ] = False,
 ) -> None:
     """Anti-detect browser CLI & Skills for AI agents, powered by Camoufox."""
+    if share is not None and session is None:
+        print("Error: --share requires an explicit --session <id>", file=sys.stderr)
+        raise typer.Exit(1)
+
+    resolved_session = session if session is not None else DEFAULT_SESSION
+    if share is not None and share == resolved_session:
+        print(
+            f"Error: --share and --session cannot use the same name '{share}'",
+            file=sys.stderr,
+        )
+        raise typer.Exit(1)
+
     if clone_from is not None:
         clone_src: str | None = ops.get_profile_path(clone_from)
         if not os.path.isdir(clone_src):
@@ -185,11 +209,14 @@ def global_options(
         if user_data_dir is not None:
             resolved = user_data_dir
         elif persistent:
-            resolved = ops.get_profile_path(session)
+            profile_name = share if share is not None else resolved_session
+            resolved = ops.get_profile_path(profile_name)
         else:
             resolved = None
+
     ctx.obj = Flags(
-        session=session,
+        session=resolved_session,
+        share=share,
         runtime_dir=runtime_dir,
         headed=headed,
         timeout=timeout,
@@ -215,7 +242,7 @@ def _abort_on_response_error(e: ops.ResponseError) -> NoReturn:
 
 def _run(ctx: typer.Context, command: SessionCommand) -> None:
     f = cast(Flags, ctx.obj)
-    cmd = command.model_copy(update={"session": f.session})
+    cmd = command.model_copy(update={"session": f.session, "share": f.share})
     ops.ensure_daemon(f.runtime_dir)
     sock = ops.get_socket_path(f.runtime_dir)
     last_err = ""
@@ -601,33 +628,48 @@ def sessions(
 ) -> None:
     """List active sessions, or persistent profiles with --persistent."""
     f = cast(Flags, ctx.obj)
+    if persistent:
+        _print_persistent_profiles(f.json)
+        return
+
     try:
-        names = (
-            ops.list_persistent_sessions()
-            if persistent
-            else ops.list_sessions(f.runtime_dir)
-        )
+        active = ops.list_sessions(f.runtime_dir)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         raise typer.Exit(1) from e
 
     if f.json:
+        print(json.dumps([s.model_dump() for s in active], indent=2))
+    elif not active:
+        print("No active sessions.")
+    else:
+        for s in active:
+            print(f"{s.name} (browser: {s.browser})" if s.shared else s.name)
+
+
+def _print_persistent_profiles(json_mode: bool) -> None:
+    try:
+        names = ops.list_persistent_sessions()
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        raise typer.Exit(1) from e
+
+    if json_mode:
         print(json.dumps(names, indent=2))
     elif not names:
-        print("No persistent profiles." if persistent else "No active sessions.")
+        print("No persistent profiles.")
     else:
-        if persistent:
-            print(f"From {ops.PROFILES_DIR}/:\n")
+        print(f"From {ops.PROFILES_DIR}/:\n")
         for s in names:
-            print(f"  {s}" if persistent else s)
+            print(f"  {s}")
 
 
 @app.command()
 def close(ctx: typer.Context) -> None:
-    """Close the current session's Browser."""
+    """Close the current Session (and its Browser if no Sessions remain)."""
     f = cast(Flags, ctx.obj)
     sock = ops.get_socket_path(f.runtime_dir)
-    cmd = CloseCommand(id="r1", session=f.session)
+    cmd = CloseCommand(id="r1", session=f.session, share=f.share)
     try:
         response = ops.send_command(sock, cmd)
         print_response(response, f.json)

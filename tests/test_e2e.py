@@ -11,7 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from camoufox_cli.models import OkResponse, Response, ResponseData, response_adapter
+from camoufox_cli.models import (
+    ErrorResponse,
+    OkResponse,
+    Response,
+    ResponseData,
+    SessionInfo,
+    response_adapter,
+)
 from camoufox_cli.server import DaemonServer
 from camoufox_cli.types import resolve_runtime_paths
 
@@ -333,7 +340,10 @@ class TestE2E:
                     paths.socket_path, {"id": "ls", "action": "sessions", "params": {}}
                 )
             ).sessions
-            assert sessions == ["session-a", "session-b"]
+            assert sessions == [
+                SessionInfo(name="session-a", browser="session-a", shared=False),
+                SessionInfo(name="session-b", browser="session-b", shared=False),
+            ]
 
             # Verify DOM & localStorage isolation between Standalone Sessions.
             _ = ok(
@@ -452,7 +462,8 @@ class TestE2E:
 
             # Wait for 'short' to exceed its 2s idle timeout and be reaped.
             deadline = time.monotonic() + 8.0
-            sessions: list[str] | None = None
+            sessions: list[SessionInfo] | None = None
+            expected = [SessionInfo(name="long", browser="long", shared=False)]
             while time.monotonic() < deadline:
                 sessions = data(
                     send_command(
@@ -460,11 +471,11 @@ class TestE2E:
                         {"id": "ls", "action": "sessions", "params": {}},
                     )
                 ).sessions
-                if sessions == ["long"]:
+                if sessions == expected:
                     break
                 time.sleep(0.25)
 
-            assert sessions == ["long"]
+            assert sessions == expected
             assert thread.is_alive()
 
             # Sibling 'long' continues working normally.
@@ -495,6 +506,412 @@ class TestE2E:
             assert not os.path.exists(paths.socket_path)
             assert not os.path.exists(paths.pid_path)
             assert os.path.exists(paths.lock_path)
+        finally:
+            if thread.is_alive():
+                with contextlib.suppress(Exception):
+                    _ = send_command(
+                        paths.socket_path,
+                        {
+                            "id": "cl2",
+                            "action": "close",
+                            "session": "long",
+                            "params": {},
+                        },
+                    )
+                thread.join(timeout=10)
+
+    def test_shared_browser_tenant_sessions_e2e(self, tmp_path: Path):
+        """Tenant Sessions share one Browser while isolating Tabs, refs, history."""
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
+        thread = threading.Thread(
+            target=_start_daemon_thread, args=(server,), daemon=True
+        )
+        thread.start()
+        wait_for_socket(paths.socket_path)
+
+        cookies_file = tmp_path / "cookies.json"
+        _ = cookies_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "shared_tok",
+                        "value": "abc123",
+                        "domain": "shared.example.test",
+                        "path": "/",
+                    }
+                ]
+            )
+        )
+
+        try:
+            # 1. First Tenant Session auto-starts Shared Browser with no phantom Tab.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ow1",
+                        "action": "open",
+                        "session": "w1",
+                        "share": "pool",
+                        "params": {"url": FIXTURE_URL},
+                    },
+                )
+            ).success
+            shared_ctx = server._shared_browsers["pool"].browser.get_context()
+            assert len(shared_ctx.pages) == 1
+
+            # 2. Second Tenant Session joins same Shared Browser.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ow2",
+                        "action": "open",
+                        "session": "w2",
+                        "share": "pool",
+                        "params": {
+                            "url": (
+                                "data:text/html,<title>Worker2</title>"
+                                "<h1>Worker2</h1><button>W2Btn</button>"
+                            )
+                        },
+                    },
+                )
+            ).success
+            assert len(shared_ctx.pages) == 2
+
+            # 3. sessions reports Tenant membership.
+            ls = data(
+                send_command(
+                    paths.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+                )
+            ).sessions
+            assert ls == [
+                SessionInfo(name="w1", browser="pool", shared=True),
+                SessionInfo(name="w2", browser="pool", shared=True),
+            ]
+
+            # 4. Shared cookie jar across Tenant Sessions.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ci",
+                        "action": "cookies",
+                        "session": "w1",
+                        "params": {"op": "import", "path": str(cookies_file)},
+                    },
+                )
+            ).success
+            w2_cookies = data(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "cl",
+                        "action": "cookies",
+                        "session": "w2",
+                        "params": {"op": "list"},
+                    },
+                )
+            ).cookies
+            assert w2_cookies is not None
+            assert any(
+                c.get("name") == "shared_tok" and c.get("value") == "abc123"
+                for c in w2_cookies
+            )
+
+            # 5. Isolated Tabs, @refs, and navigation history.
+            tabs_w1 = data(
+                send_command(
+                    paths.socket_path,
+                    {"id": "tw1", "action": "tabs", "session": "w1", "params": {}},
+                )
+            ).tabs
+            tabs_w2 = data(
+                send_command(
+                    paths.socket_path,
+                    {"id": "tw2", "action": "tabs", "session": "w2", "params": {}},
+                )
+            ).tabs
+            assert tabs_w1 is not None and len(tabs_w1) == 1
+            assert tabs_w2 is not None and len(tabs_w2) == 1
+            assert tabs_w1[0]["title"] == "Test Fixture"
+            assert tabs_w2[0]["title"] == "Worker2"
+
+            sw_err = send_command(
+                paths.socket_path,
+                {
+                    "id": "sw1",
+                    "action": "switch",
+                    "session": "w1",
+                    "params": {"index": 1},
+                },
+            )
+            assert isinstance(sw_err, ErrorResponse)
+
+            snap_w1 = data(
+                send_command(
+                    paths.socket_path,
+                    {"id": "sn1", "action": "snapshot", "session": "w1", "params": {}},
+                )
+            ).snapshot
+            snap_w2 = data(
+                send_command(
+                    paths.socket_path,
+                    {"id": "sn2", "action": "snapshot", "session": "w2", "params": {}},
+                )
+            ).snapshot
+            assert snap_w1 is not None and snap_w2 is not None
+            btn_w2 = find_ref(snap_w2, "button")
+            assert (
+                data(
+                    send_command(
+                        paths.socket_path,
+                        {
+                            "id": "tx2",
+                            "action": "text",
+                            "session": "w2",
+                            "params": {"target": btn_w2},
+                        },
+                    )
+                ).text
+                == "W2Btn"
+            )
+
+            # History isolation: navigate w1 and go back; w2 remains unchanged.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ow1b",
+                        "action": "open",
+                        "session": "w1",
+                        "share": "pool",
+                        "params": {"url": "data:text/html,<title>W1Page2</title>"},
+                    },
+                )
+            ).success
+            assert (
+                data(
+                    send_command(
+                        paths.socket_path,
+                        {"id": "bk1", "action": "back", "session": "w1", "params": {}},
+                    )
+                ).title
+                == "Test Fixture"
+            )
+            assert (
+                data(
+                    send_command(
+                        paths.socket_path,
+                        {"id": "t2", "action": "title", "session": "w2", "params": {}},
+                    )
+                ).title
+                == "Worker2"
+            )
+
+            # 6. Namespace collisions & pageless non-open commands fail loudly.
+            assert isinstance(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "col1",
+                        "action": "open",
+                        "session": "pool",
+                        "params": {"url": FIXTURE_URL},
+                    },
+                ),
+                ErrorResponse,
+            )
+            assert isinstance(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "col2",
+                        "action": "url",
+                        "session": "w1",
+                        "share": "other",
+                        "params": {},
+                    },
+                ),
+                ErrorResponse,
+            )
+            assert isinstance(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "pg1",
+                        "action": "url",
+                        "session": "pageless",
+                        "share": "pool",
+                        "params": {},
+                    },
+                ),
+                ErrorResponse,
+            )
+            assert (
+                len(
+                    data(
+                        send_command(
+                            paths.socket_path,
+                            {"id": "ls2", "action": "sessions", "params": {}},
+                        )
+                    ).sessions
+                    or []
+                )
+                == 2
+            )
+
+            # 7. Concurrent non-blocking execution across w1 and w2 on Shared Browser.
+            wait_results: list[Response] = []
+
+            def _slow_wait() -> None:
+                wait_results.append(
+                    send_command(
+                        paths.socket_path,
+                        {
+                            "id": "ww1",
+                            "action": "wait",
+                            "session": "w1",
+                            "params": {"ms": 1500},
+                        },
+                    )
+                )
+
+            wait_thread = threading.Thread(target=_slow_wait)
+            t0 = time.monotonic()
+            wait_thread.start()
+            time.sleep(0.1)
+
+            fast_resp = send_command(
+                paths.socket_path,
+                {"id": "ft2", "action": "title", "session": "w2", "params": {}},
+            )
+            fast_elapsed = time.monotonic() - t0
+            assert ok(fast_resp).success
+            assert fast_elapsed < 1.0
+            wait_thread.join(timeout=10)
+            assert len(wait_results) == 1 and ok(wait_results[0]).success
+
+            # 8. close-tab on w1's last Tab removes w1 cleanly; w2 stays alive.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {"id": "ct1", "action": "close-tab", "session": "w1", "params": {}},
+                )
+            ).success
+            assert len(shared_ctx.pages) == 1
+            assert data(
+                send_command(
+                    paths.socket_path,
+                    {"id": "ls3", "action": "sessions", "params": {}},
+                )
+            ).sessions == [SessionInfo(name="w2", browser="pool", shared=True)]
+
+            # 9. Closing last Tenant Session closes Shared Browser & shuts down daemon.
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {"id": "cw2", "action": "close", "session": "w2", "params": {}},
+                )
+            ).success
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert not os.path.exists(paths.socket_path)
+            assert not os.path.exists(paths.pid_path)
+        finally:
+            if thread.is_alive():
+                for sess in ("w1", "w2"):
+                    with contextlib.suppress(Exception):
+                        _ = send_command(
+                            paths.socket_path,
+                            {
+                                "id": f"c_{sess}",
+                                "action": "close",
+                                "session": sess,
+                                "params": {},
+                            },
+                        )
+                thread.join(timeout=10)
+
+    def test_shared_browser_idle_timeout_e2e(self, tmp_path: Path):
+        """Idle Tenant Session times out without closing peer or Shared Browser."""
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
+        thread = threading.Thread(
+            target=_start_daemon_thread, args=(server,), daemon=True
+        )
+        thread.start()
+        wait_for_socket(paths.socket_path)
+
+        try:
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "os",
+                        "action": "open",
+                        "session": "short",
+                        "share": "pool",
+                        "params": {"url": FIXTURE_URL, "timeout": 2},
+                    },
+                )
+            ).success
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {
+                        "id": "ol",
+                        "action": "open",
+                        "session": "long",
+                        "share": "pool",
+                        "params": {"url": FIXTURE_URL, "timeout": 60},
+                    },
+                )
+            ).success
+
+            deadline = time.monotonic() + 8.0
+            sessions: list[SessionInfo] | None = None
+            expected = [SessionInfo(name="long", browser="pool", shared=True)]
+            while time.monotonic() < deadline:
+                sessions = data(
+                    send_command(
+                        paths.socket_path,
+                        {"id": "ls", "action": "sessions", "params": {}},
+                    )
+                ).sessions
+                if sessions == expected:
+                    break
+                time.sleep(0.25)
+
+            assert sessions == expected
+            assert thread.is_alive()
+            shared_ctx = server._shared_browsers["pool"].browser.get_context()
+            assert len(shared_ctx.pages) == 1
+            assert (
+                data(
+                    send_command(
+                        paths.socket_path,
+                        {
+                            "id": "tl",
+                            "action": "title",
+                            "session": "long",
+                            "params": {},
+                        },
+                    )
+                ).title
+                == "Test Fixture"
+            )
+
+            assert ok(
+                send_command(
+                    paths.socket_path,
+                    {"id": "cl", "action": "close", "session": "long", "params": {}},
+                )
+            ).success
+            thread.join(timeout=10)
+            assert not thread.is_alive()
         finally:
             if thread.is_alive():
                 with contextlib.suppress(Exception):
