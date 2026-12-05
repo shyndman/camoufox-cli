@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from playwright.async_api import BrowserContext, Page
 
@@ -32,6 +33,7 @@ class Session:
         browser: BrowserRuntime | None = None,
         share: str | None = None,
         settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
+        on_last_tab_closed: Callable[[Session], None] | None = None,
     ) -> None:
         self.name: str = name
         self.browser: BrowserRuntime = (
@@ -43,8 +45,10 @@ class Session:
         self.refs: RefRegistry = RefRegistry()
         self.snapshots: SnapshotStore = SnapshotStore(session=name)
         self.settle_config: SettleConfig = settle_config
+        self._on_last_tab_closed: Callable[[Session], None] | None = on_last_tab_closed
 
         self._tabs: list[Page] = []
+        self._listened_tabs: set[Page] = set()
         self._active_tab: Page | None = None
         self._last_tab_sig: frozenset[int] | None = None
 
@@ -105,6 +109,102 @@ class Session:
 
         return pages
 
+    def _attach_tab(self, page: Page) -> bool:
+        """Register ``page`` as an owned Tab and wire popup/close listeners."""
+        if page in self._tabs:
+            return False
+
+        self._tabs.append(page)
+        if page not in self._listened_tabs:
+            page.on("popup", self._on_popup)
+            page.on("close", self._on_tab_closed)
+            self._listened_tabs.add(page)
+
+        return True
+
+    def _detach_tab_listeners(self, page: Page) -> None:
+        """Remove popup and close listeners from ``page`` if attached."""
+        if page not in self._listened_tabs:
+            return
+
+        self._listened_tabs.remove(page)
+        page.remove_listener("popup", self._on_popup)
+        page.remove_listener("close", self._on_tab_closed)
+
+    def _detach_all_tab_listeners(self) -> None:
+        """Remove popup and close listeners from all tracked Tabs."""
+        for page in list(self._listened_tabs):
+            self._detach_tab_listeners(page)
+
+    def _on_popup(self, popup: Page) -> None:
+        """Attribute a dynamically opened popup Tab to this Session recursively."""
+        if not self.has_tabs:
+            return
+        if not self._attach_tab(popup):
+            return
+
+        logger.info(
+            "Attributed popup Tab (%s) to session=%s browser=%s shared=%s "
+            + "(owned_tabs=%d)",
+            popup.url,
+            self.name,
+            self.browser_id,
+            self.is_shared,
+            len(self._tabs),
+        )
+
+    def _on_tab_closed(self, page: Page) -> None:
+        """Remove an externally closed Tab and promote a survivor or tear down."""
+        self._detach_tab_listeners(page)
+        if page not in self._tabs:
+            return
+
+        closed_url = page.url
+        idx = self._tabs.index(page)
+        was_active = page is self._active_tab
+        _ = self._tabs.pop(idx)
+
+        if not self._tabs:
+            self.clear_local_state()
+            logger.info(
+                "Last Tab (%s) closed externally for session=%s browser=%s shared=%s",
+                closed_url,
+                self.name,
+                self.browser_id,
+                self.is_shared,
+            )
+            if self._on_last_tab_closed is not None:
+                self._on_last_tab_closed(self)
+            return
+
+        if was_active:
+            survivor_idx = idx - 1 if idx > 0 else 0
+            survivor = self._tabs[survivor_idx]
+            self._active_tab = survivor
+            self.refs.clear()
+            self.reset_history(survivor.url)
+            logger.info(
+                "Active Tab (%s) closed externally; promoted %s "
+                + "(session=%s browser=%s shared=%s remaining_tabs=%d)",
+                closed_url,
+                survivor.url,
+                self.name,
+                self.browser_id,
+                self.is_shared,
+                len(self._tabs),
+            )
+            return
+
+        logger.info(
+            "Non-active Tab (%s) closed externally "
+            + "(session=%s browser=%s shared=%s remaining_tabs=%d)",
+            closed_url,
+            self.name,
+            self.browser_id,
+            self.is_shared,
+            len(self._tabs),
+        )
+
     async def ensure_tab(
         self, config: BrowserLaunchConfig | None = None, *, headless: bool = True
     ) -> Page:
@@ -115,7 +215,7 @@ class Session:
         page = await self.browser.open_initial_or_new_tab(
             config=config, headless=headless
         )
-        self._tabs.append(page)
+        _ = self._attach_tab(page)
         self._active_tab = page
 
         logger.info(
@@ -227,7 +327,14 @@ class Session:
         new_idx = idx - 1 if idx > 0 else 1
         survivor = pages[new_idx]
 
-        self._tabs = [p for p in pages if p is not current]
+        remaining = [p for p in pages if p is not current]
+        remaining_set = set(remaining)
+        for tab in list(self._tabs):
+            if tab not in remaining_set:
+                self._detach_tab_listeners(tab)
+        self._detach_tab_listeners(current)
+
+        self._tabs = remaining
         self._active_tab = survivor
         self.refs.clear()
         self.reset_history(survivor.url)
@@ -246,6 +353,7 @@ class Session:
     async def _close_last_tab(self, only: Page) -> bool:
         """Close a Session's sole remaining Tab and wipe its local Session state."""
         only_url = only.url
+        self._detach_all_tab_listeners()
         self._tabs.clear()
         self._active_tab = None
 
@@ -261,6 +369,11 @@ class Session:
 
     async def _promote_after_external_close(self, pages: list[Page]) -> bool:
         """Recover from external active-Tab closure by promoting the tail Tab."""
+        live_set = set(pages)
+        for tab in list(self._tabs):
+            if tab not in live_set:
+                self._detach_tab_listeners(tab)
+
         survivor = pages[-1]
         self._tabs = list(pages)
         self._active_tab = survivor
@@ -279,6 +392,10 @@ class Session:
     async def close_tabs(self) -> None:
         """Close all live Tabs owned by this Session and clear local state."""
         pages = list(self.live_tabs())
+        self._detach_all_tab_listeners()
+        self._tabs.clear()
+        self._active_tab = None
+
         for page in pages:
             try:
                 await page.close()
@@ -301,6 +418,7 @@ class Session:
 
     def clear_local_state(self) -> None:
         """Clear Tabs, history, Tab signature, refs, and snapshots."""
+        self._detach_all_tab_listeners()
         self._tabs.clear()
         self._active_tab = None
         self._last_tab_sig = None

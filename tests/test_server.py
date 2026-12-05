@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import signal
 import socket
@@ -255,12 +256,30 @@ class _FakePage:
         self._context: _FakeContext = context
         self.url: str = "https://example.com"
         self.closed: bool = False
+        self._listeners: dict[str, list[Callable[[Page], object]]] = {}
 
-    def on(self, event: str, fn: object) -> None:
-        del event, fn
+    def on(self, event: str, fn: Callable[[Page], object]) -> None:
+        self._listeners.setdefault(event, []).append(fn)
 
-    def remove_listener(self, event: str, fn: object) -> None:
-        del event, fn
+    def remove_listener(self, event: str, fn: Callable[[Page], object]) -> None:
+        listeners = self._listeners.get(event)
+        if listeners and fn in listeners:
+            listeners.remove(fn)
+
+    def emit_popup(self, url: str = "https://popup.test") -> "_FakePage":
+        popup = _FakePage(self._context)
+        popup.url = url
+        self._context.pages.append(popup)
+        for fn in list(self._listeners.get("popup", [])):
+            _ = fn(cast(Page, cast(object, popup)))
+        return popup
+
+    def close_externally(self) -> None:
+        self.closed = True
+        if self in self._context.pages:
+            self._context.pages.remove(self)
+        for fn in list(self._listeners.get("close", [])):
+            _ = fn(cast(Page, cast(object, self)))
 
     async def goto(self, url: str, *, wait_until: str = "load") -> None:
         del wait_until
@@ -273,9 +292,7 @@ class _FakePage:
         pass
 
     async def close(self) -> None:
-        self.closed = True
-        if self in self._context.pages:
-            self._context.pages.remove(self)
+        self.close_externally()
 
     async def evaluate(self, js: str, arg: object = None) -> object:
         del js
@@ -1538,3 +1555,392 @@ class TestIdleTimer:
         gen2 = timer.arm()
         await asyncio.sleep(0.01)
         assert fired == [gen2]
+
+
+class TestDynamicTabLifecycle:
+    async def test_popup_attribution_and_scoped_tab_injection_on_shared_browser(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(monkeypatch, pages_by_session=pages_by_session)
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1.test"},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {"url": "https://w2.test"},
+                },
+            )
+
+            # Confirm baselines are settled (no unsolicited tab injection).
+            u1_base = await _send_async_command(
+                server.socket_path,
+                {"id": "u1b", "action": "url", "session": "w1", "params": {}},
+            )
+            u2_base = await _send_async_command(
+                server.socket_path,
+                {"id": "u2b", "action": "url", "session": "w2", "params": {}},
+            )
+            assert isinstance(u1_base, OkResponse)
+            assert u1_base.data is not None and u1_base.data.tabs is None
+            assert isinstance(u2_base, OkResponse)
+            assert u2_base.data is not None and u2_base.data.tabs is None
+
+            # Spawn popup and nested popup on w1.
+            pop1 = pages_by_session["w1"][0].emit_popup("https://pop1.test")
+            _ = pop1.emit_popup("https://pop2.test")
+
+            # w2 receives NO tab-change injection and cannot see or switch to popups.
+            u2_after = await _send_async_command(
+                server.socket_path,
+                {"id": "u2a", "action": "url", "session": "w2", "params": {}},
+            )
+            assert isinstance(u2_after, OkResponse)
+            assert u2_after.data is not None and u2_after.data.tabs is None
+
+            t2 = await _send_async_command(
+                server.socket_path,
+                {"id": "t2", "action": "tabs", "session": "w2", "params": {}},
+            )
+            assert isinstance(t2, OkResponse) and t2.data is not None
+            assert t2.data.tabs is not None and [t["url"] for t in t2.data.tabs] == [
+                "https://w2.test"
+            ]
+
+            sw2_err = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "sw2",
+                    "action": "switch",
+                    "session": "w2",
+                    "params": {"index": 1},
+                },
+            )
+            assert isinstance(sw2_err, ErrorResponse)
+
+            # w1 receives scoped tab-change injection with all 3 owned Tabs.
+            u1_after = await _send_async_command(
+                server.socket_path,
+                {"id": "u1a", "action": "url", "session": "w1", "params": {}},
+            )
+            assert isinstance(u1_after, OkResponse) and u1_after.data is not None
+            assert u1_after.data.tabs is not None
+            assert [t["url"] for t in u1_after.data.tabs] == [
+                "https://w1.test",
+                "https://pop1.test",
+                "https://pop2.test",
+            ]
+
+            sw1_ok = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "sw1",
+                    "action": "switch",
+                    "session": "w1",
+                    "params": {"index": 2},
+                },
+            )
+            assert isinstance(sw1_ok, OkResponse)
+
+            # Subsequent w1 command sees no further diff.
+            u1_steady = await _send_async_command(
+                server.socket_path,
+                {"id": "u1s", "action": "url", "session": "w1", "params": {}},
+            )
+            assert isinstance(u1_steady, OkResponse) and u1_steady.data is not None
+            assert u1_steady.data.url == "https://pop2.test"
+            assert u1_steady.data.tabs is None
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c1", "action": "close", "session": "w1", "params": {}},
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c2", "action": "close", "session": "w2", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_external_non_last_tab_close_promotes_and_injects_only_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(monkeypatch, pages_by_session=pages_by_session)
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1.test"},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {"url": "https://w2.test"},
+                },
+            )
+
+            pop1 = pages_by_session["w1"][0].emit_popup("https://pop1.test")
+            pop2 = pop1.emit_popup("https://pop2.test")
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "sw1",
+                    "action": "switch",
+                    "session": "w1",
+                    "params": {"index": 2},
+                },
+            )
+
+            # External close of active pop2 promotes pop1 and injects w1 tabs only.
+            pop2.close_externally()
+
+            u2_resp = await _send_async_command(
+                server.socket_path,
+                {"id": "u2", "action": "url", "session": "w2", "params": {}},
+            )
+            assert isinstance(u2_resp, OkResponse) and u2_resp.data is not None
+            assert u2_resp.data.tabs is None
+
+            u1_resp = await _send_async_command(
+                server.socket_path,
+                {"id": "u1", "action": "url", "session": "w1", "params": {}},
+            )
+            assert isinstance(u1_resp, OkResponse) and u1_resp.data is not None
+            assert u1_resp.data.url == "https://pop1.test"
+            assert u1_resp.data.tabs is not None
+            assert [(t["url"], t["active"]) for t in u1_resp.data.tabs] == [
+                ("https://w1.test", False),
+                ("https://pop1.test", True),
+            ]
+
+            # External close of non-active w1 tab keeps pop1 active and injects w1 only.
+            pages_by_session["w1"][0].close_externally()
+
+            u2_resp2 = await _send_async_command(
+                server.socket_path,
+                {"id": "u2b", "action": "url", "session": "w2", "params": {}},
+            )
+            assert isinstance(u2_resp2, OkResponse) and u2_resp2.data is not None
+            assert u2_resp2.data.tabs is None
+
+            u1_resp2 = await _send_async_command(
+                server.socket_path,
+                {"id": "u1b", "action": "url", "session": "w1", "params": {}},
+            )
+            assert isinstance(u1_resp2, OkResponse) and u1_resp2.data is not None
+            assert u1_resp2.data.url == "https://pop1.test"
+            assert u1_resp2.data.tabs is not None
+            assert [(t["url"], t["active"]) for t in u1_resp2.data.tabs] == [
+                ("https://pop1.test", True)
+            ]
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c1", "action": "close", "session": "w1", "params": {}},
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "c2", "action": "close", "session": "w2", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_external_last_tab_close_on_shared_browser_drains_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        browser_closes: dict[str, int] = {}
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            browser_closes=browser_closes,
+            pages_by_session=pages_by_session,
+        )
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://w1.test"},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {"url": "https://w2.test"},
+                },
+            )
+
+            # Closing w1's only Tab unregisters w1; pool & w2 stay alive.
+            pages_by_session["w1"][0].close_externally()
+            await asyncio.sleep(0.02)
+
+            ls = await _send_async_command(
+                server.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+            )
+            assert isinstance(ls, OkResponse) and ls.data is not None
+            assert ls.data.sessions == [
+                SessionInfo(name="w2", browser="pool", shared=True)
+            ]
+            assert browser_closes == {}
+            assert not task.done()
+
+            u2 = await _send_async_command(
+                server.socket_path,
+                {"id": "u2", "action": "url", "session": "w2", "params": {}},
+            )
+            assert isinstance(u2, OkResponse) and u2.data is not None
+            assert u2.data.tabs is None
+
+            # Closing w2's only Tab closes pool and shuts down the daemon.
+            pages_by_session["w2"][0].close_externally()
+            _ = await asyncio.wait_for(task, timeout=2.0)
+            assert browser_closes == {"pool": 1}
+        finally:
+            if not task.done():
+                server._request_shutdown("test cleanup")
+                _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_external_last_tab_close_standalone_and_log_context(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        browser_closes: dict[str, int] = {}
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            browser_closes=browser_closes,
+            pages_by_session=pages_by_session,
+        )
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            with caplog.at_level(logging.INFO, logger="camoufox_cli"):
+                _ = await _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": "os1",
+                        "action": "open",
+                        "session": "s1",
+                        "params": {"url": "https://s1.test"},
+                    },
+                )
+                _ = await _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": "os2",
+                        "action": "open",
+                        "session": "s2",
+                        "params": {"url": "https://s2.test"},
+                    },
+                )
+
+                pop1 = pages_by_session["s1"][0].emit_popup("https://s1pop.test")
+                pop1.close_externally()
+
+                pages_by_session["s1"][0].close_externally()
+                await asyncio.sleep(0.02)
+
+                assert browser_closes == {"s1": 1}
+                assert not task.done()
+
+                pages_by_session["s2"][0].close_externally()
+                _ = await asyncio.wait_for(task, timeout=2.0)
+                assert browser_closes == {"s1": 1, "s2": 1}
+
+            assert "Attributed popup Tab (https://s1pop.test)" in caplog.text
+            assert "session=s1 browser=s1" in caplog.text
+            assert "closed externally" in caplog.text
+            assert "session=s2 browser=s2" in caplog.text
+        finally:
+            if not task.done():
+                server._request_shutdown("test cleanup")
+                _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_external_last_tab_close_mid_command_tears_down_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        browser_closes: dict[str, int] = {}
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            slow_action_delay=0.1,
+            slow_session="solo",
+            browser_closes=browser_closes,
+            pages_by_session=pages_by_session,
+        )
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o1",
+                    "action": "open",
+                    "session": "solo",
+                    "params": {"url": "https://solo.test"},
+                },
+            )
+
+            cmd_task = asyncio.create_task(
+                _send_async_command(
+                    server.socket_path,
+                    {"id": "u1", "action": "url", "session": "solo", "params": {}},
+                )
+            )
+            await asyncio.sleep(0.02)
+            pages_by_session["solo"][0].close_externally()
+
+            resp = await asyncio.wait_for(cmd_task, timeout=2.0)
+            assert isinstance(resp, ErrorResponse)
+            _ = await asyncio.wait_for(task, timeout=2.0)
+            assert browser_closes == {"solo": 1}
+        finally:
+            if not task.done():
+                server._request_shutdown("test cleanup")
+                _ = await asyncio.wait_for(task, timeout=2.0)
