@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -301,7 +301,12 @@ class SessionRegistry:
 
         if cmd.share is None:
             browser = BrowserRuntime(browser_id=cmd.session, shared=False)
-            session = Session(name=cmd.session, browser=browser, share=None)
+            session = Session(
+                name=cmd.session,
+                browser=browser,
+                share=None,
+                on_empty=self._on_session_emptied,
+            )
             entry: SharedBrowser | None = None
         else:
             entry = self._shared_browsers.get(cmd.share)
@@ -310,7 +315,12 @@ class SessionRegistry:
                 entry = SharedBrowser(name=cmd.share, browser=browser)
                 self._shared_browsers[cmd.share] = entry
                 logger.info("Created Shared Browser entry browser=%s", cmd.share)
-            session = Session(name=cmd.session, browser=entry.browser, share=cmd.share)
+            session = Session(
+                name=cmd.session,
+                browser=entry.browser,
+                share=cmd.share,
+                on_empty=self._on_session_emptied,
+            )
 
         hosted = HostedSession(
             session=session,
@@ -505,11 +515,43 @@ class SessionRegistry:
             len(self._sessions),
         )
 
-    def _schedule_reap(self, hosted: HostedSession, expected_gen: int) -> None:
-        """Spawn the async idle-reap task from a synchronous ``IdleTimer`` callback."""
-        task = asyncio.create_task(self._reap_idle_session(hosted, expected_gen))
+    def _spawn_background(self, coro: Coroutine[object, object, None]) -> None:
+        """Schedule a tracked background task cancelled on daemon shutdown."""
+        task = asyncio.create_task(coro)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def _on_session_emptied(self, session: Session) -> None:
+        """Schedule async cleanup when a Session loses its last Tab externally."""
+        hosted = self._sessions.get(session.name)
+        if hosted is None or hosted.session is not session:
+            return
+
+        self._spawn_background(self._teardown_externally_closed_session(hosted))
+
+    async def _teardown_externally_closed_session(self, hosted: HostedSession) -> None:
+        """Unregister an externally emptied Session and close its Browser if unused."""
+        async with hosted.command_lock:
+            if self._sessions.get(hosted.name) is not hosted or hosted.session.has_tabs:
+                return
+
+            logger.info(
+                "Unregistering externally emptied session=%s browser=%s shared=%s",
+                hosted.name,
+                hosted.browser_id,
+                hosted.share is not None,
+            )
+            await self._teardown_session(
+                hosted,
+                reason="external last tab close",
+                tabs_already_closed=True,
+            )
+
+        self._maybe_drain("last Browser closed after external tab close")
+
+    def _schedule_reap(self, hosted: HostedSession, expected_gen: int) -> None:
+        """Spawn the async idle-reap task from a synchronous ``IdleTimer`` callback."""
+        self._spawn_background(self._reap_idle_session(hosted, expected_gen))
 
     async def _reap_idle_session(
         self, hosted: HostedSession, expected_gen: int
