@@ -1,6 +1,7 @@
 """Tests for BrowserRuntime and Session Tab bookkeeping without launching a browser."""
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import cast, override
@@ -11,7 +12,7 @@ from playwright.async_api import BrowserContext, Page
 
 import camoufox_cli.browser as browser_mod
 from camoufox_cli.browser import PROFILE_LOCK_FILES, BrowserRuntime
-from camoufox_cli.session import Session
+from camoufox_cli.session import _MAX_HISTORY, Session
 from camoufox_cli.types import BrowserLaunchConfig, ProxySettings
 
 
@@ -417,3 +418,32 @@ class TestLaunchConfigCloneAndRollback:
         assert len(pages) == 2
         assert pages[0] is not pages[1]
         await runtime.close()
+
+
+class TestSessionHistoryAndTabSignature:
+    def test_push_history_warns_and_truncates_past_limit(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        session = Session(name="hist")
+        with caplog.at_level(logging.WARNING, logger="camoufox_cli.session"):
+            for i in range(_MAX_HISTORY + 3):
+                session.push_history(f"https://example.com/{i}")
+
+        assert len(session._history) == _MAX_HISTORY
+        assert session._history[0] == "https://example.com/3"
+        assert session._history[-1] == f"https://example.com/{_MAX_HISTORY + 2}"
+        assert "exceeded" in caplog.text
+
+    async def test_clear_local_state_resets_history_and_tab_signature(self) -> None:
+        p1 = FakePage("https://one", "One")
+        session = _session_with_pages([p1], [p1], p1)
+        session.push_history("https://one")
+
+        tabs = await session.tabs_if_changed()
+        assert tabs is not None
+        assert await session.tabs_if_changed() is None
+
+        session.clear_local_state()
+        assert session._history == []
+        assert session._history_index == -1
+        assert session._last_tab_sig is None

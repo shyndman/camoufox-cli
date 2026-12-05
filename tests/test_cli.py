@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from camoufox_cli import operations as ops
@@ -59,7 +60,7 @@ from camoufox_cli.operations import (
     send_command,
     spawn_daemon,
 )
-from camoufox_cli.types import Tab
+from camoufox_cli.types import Flags, Tab
 
 runner = CliRunner()
 
@@ -1038,3 +1039,34 @@ class TestSendCommandRetrySafety:
         with pytest.raises(Exception) as exc:
             _ = send_command(missing, TitleCommand(id="r1"))
         assert not isinstance(exc.value, ResponseError)
+
+
+class TestFlagsValidation:
+    def test_flags_model_rejects_same_share_and_session(self):
+        with pytest.raises(ValidationError, match="same name"):
+            _ = Flags(session="pool", share="pool")
+
+    def test_flags_model_rejects_clone_from_with_persistent(self):
+        with pytest.raises(ValidationError, match="conflicts"):
+            _ = Flags(persistent="/tmp/prof", clone_from="/tmp/src")
+
+    def test_from_cli_options_validates_and_resolves_profiles(self, tmp_path: Path):
+        (tmp_path / "src").mkdir()
+        flags = Flags.from_cli_options(
+            session="work",
+            share=None,
+            runtime_dir="/tmp",
+            headed=False,
+            timeout=60,
+            json_output=True,
+            persistent=False,
+            user_data_dir=None,
+            proxy=None,
+            geoip=True,
+            locale=None,
+            clone_from="src",
+            resolve_profile_path=lambda name: str(tmp_path / name),
+        )
+        assert flags.json_output is True
+        assert flags.clone_from == str(tmp_path / "src")
+        assert flags.persistent is None

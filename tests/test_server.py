@@ -15,8 +15,12 @@ import pytest
 from playwright.async_api import BrowserContext, Page
 
 import camoufox_cli.commands as commands_mod
-import camoufox_cli.server as server_mod
+import camoufox_cli.registry as registry_mod
 from camoufox_cli.browser import BrowserRuntime
+from camoufox_cli.foundation.runtime_guard import (
+    DaemonAlreadyRunningError,
+    DaemonRuntimeGuard,
+)
 from camoufox_cli.models import (
     CloseCommand,
     Command,
@@ -29,9 +33,10 @@ from camoufox_cli.models import (
     response_adapter,
 )
 from camoufox_cli.protocol import error_response, ok_response
-from camoufox_cli.server import DaemonServer, SessionState
+from camoufox_cli.registry import IdleTimer, _inject_tab_changes
+from camoufox_cli.server import DaemonServer
 from camoufox_cli.session import Session
-from camoufox_cli.types import BrowserLaunchConfig, Tab
+from camoufox_cli.types import BrowserLaunchConfig, Tab, resolve_runtime_paths
 
 
 class _StubPage:
@@ -70,6 +75,7 @@ class FakeSession:
         self._pages: list[object] = pages
         self._tabs: list[Tab] = tabs
         self._running: bool = running
+        self._last_tab_sig: frozenset[int] | None = None
         self.browser: _StubBrowser = _StubBrowser(running)
 
     @property
@@ -88,12 +94,18 @@ class FakeSession:
     async def get_tabs(self) -> list[Tab]:
         return self._tabs
 
+    async def tabs_if_changed(self) -> list[Tab] | None:
+        if not self.is_running:
+            return None
+        sig = frozenset(id(p) for p in self.live_tabs())
+        if sig == self._last_tab_sig:
+            return None
+        self._last_tab_sig = sig
+        return await self.get_tabs()
 
-def _session_state(session: FakeSession) -> SessionState:
-    return SessionState(
-        session=cast(Session, cast(object, session)),
-        timeout_s=60,
-    )
+
+def _as_session(session: FakeSession) -> Session:
+    return cast(Session, cast(object, session))
 
 
 def _ok(data: dict[str, object] | None = None) -> OkResponse:
@@ -110,37 +122,34 @@ class TestInjectTabChanges:
     async def test_injects_tab_list_when_set_changes(self):
         pages = [object(), object()]
         tabs = [_tab(0, True), _tab(1, False)]
-        d = DaemonServer()
-        state = _session_state(FakeSession("s1", pages, tabs))
+        session = _as_session(FakeSession("s1", pages, tabs))
 
         resp = _ok()
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert resp.data is not None
         assert resp.data.tabs == tabs
 
     async def test_does_not_reinject_when_set_unchanged(self):
         pages = [object(), object()]
-        d = DaemonServer()
-        state = _session_state(FakeSession("s1", pages, [_tab(0, True)]))
+        session = _as_session(FakeSession("s1", pages, [_tab(0, True)]))
 
         first = _ok()
-        await d._inject_tab_changes(state, first)
+        await _inject_tab_changes(session, first)
         assert first.data is not None and first.data.tabs is not None
 
         second = _ok()
-        await d._inject_tab_changes(state, second)
+        await _inject_tab_changes(session, second)
         assert second.data is None or second.data.tabs is None
 
     async def test_tracks_sessions_independently(self):
-        d = DaemonServer()
-        s1 = _session_state(FakeSession("s1", [object()], [_tab(0, True, "https://1")]))
-        s2 = _session_state(FakeSession("s2", [object()], [_tab(0, True, "https://2")]))
+        s1 = _as_session(FakeSession("s1", [object()], [_tab(0, True, "https://1")]))
+        s2 = _as_session(FakeSession("s2", [object()], [_tab(0, True, "https://2")]))
 
         r1 = _ok()
         r2 = _ok()
-        await d._inject_tab_changes(s1, r1)
-        await d._inject_tab_changes(s2, r2)
+        await _inject_tab_changes(s1, r1)
+        await _inject_tab_changes(s2, r2)
 
         assert r1.data is not None and r1.data.tabs is not None
         assert r2.data is not None and r2.data.tabs is not None
@@ -160,13 +169,9 @@ class TestInjectTabChanges:
         s2._tabs = [cast(Page, cast(object, p2))]
         s2._active_tab = cast(Page, cast(object, p2))
 
-        d = DaemonServer()
-        st1 = SessionState(session=s1, timeout_s=60)
-        st2 = SessionState(session=s2, timeout_s=60)
-
         r1, r2 = _ok(), _ok()
-        await d._inject_tab_changes(st1, r1)
-        await d._inject_tab_changes(st2, r2)
+        await _inject_tab_changes(s1, r1)
+        await _inject_tab_changes(s2, r2)
 
         assert r1.data is not None and r1.data.tabs == [
             _tab(0, True, "https://w1", "W1")
@@ -181,24 +186,22 @@ class TestInjectTabChanges:
         s1._tabs.append(cast(Page, cast(object, p1b)))
 
         r2_next = _ok()
-        await d._inject_tab_changes(st2, r2_next)
+        await _inject_tab_changes(s2, r2_next)
         assert r2_next.data is None or r2_next.data.tabs is None
 
     async def test_skips_when_browser_not_running(self):
-        d = DaemonServer()
-        state = _session_state(FakeSession("s1", [], [], running=False))
+        session = _as_session(FakeSession("s1", [], [], running=False))
 
         resp = _ok()
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert resp.data is None or resp.data.tabs is None
 
     async def test_skips_on_failed_response(self):
-        d = DaemonServer()
-        state = _session_state(FakeSession("s1", [object()], [_tab(0, True)]))
+        session = _as_session(FakeSession("s1", [object()], [_tab(0, True)]))
 
         resp = ErrorResponse(id="r1", error="boom")
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert isinstance(resp, ErrorResponse)
 
@@ -206,11 +209,10 @@ class TestInjectTabChanges:
         """A tab command already carries its own list; injection must not clobber it."""
         pages = [object()]
         handler_tabs = [_tab(0, True, url="https://handler")]
-        d = DaemonServer()
-        state = _session_state(FakeSession("s1", pages, [_tab(0, False)]))
+        session = _as_session(FakeSession("s1", pages, [_tab(0, False)]))
 
         resp = _ok({"tabs": handler_tabs})
-        await d._inject_tab_changes(state, resp)
+        await _inject_tab_changes(session, resp)
 
         assert resp.data is not None
         assert resp.data.tabs == handler_tabs
@@ -410,7 +412,7 @@ def _install_fake_browser_ops(
             if active_counter is not None:
                 active_counter[sess] -= 1
 
-    monkeypatch.setattr(server_mod, "execute_command", _spy_execute)
+    monkeypatch.setattr(registry_mod, "execute_command", _spy_execute)
 
 
 class TestFlockSingleDaemon:
@@ -535,10 +537,11 @@ class TestAsyncUnixServer:
             path: str | None = None,
             *,
             backlog: int = 100,
+            limit: int = 65536,
         ) -> asyncio.Server:
             recorded_backlogs.append(backlog)
             return await orig_start_unix_server(
-                client_connected_cb, path=path, backlog=backlog
+                client_connected_cb, path=path, backlog=backlog, limit=limit
             )
 
         monkeypatch.setattr(asyncio, "start_unix_server", _spy_start_unix_server)
@@ -581,9 +584,8 @@ class TestAsyncUnixServer:
         assert os.path.exists(server.lock_path)
 
     async def test_idle_timeout_shuts_down_server_when_no_browser_launched(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_S", 0.01)
         server = _tmp_server(tmp_path, timeout_s=0)
         task = asyncio.create_task(server.serve(install_signals=False))
 
@@ -742,7 +744,6 @@ class TestAsyncUnixServer:
     async def test_per_session_idle_timeout_closes_only_idle_session(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_S", 0.02)
         _install_fake_browser_ops(monkeypatch)
 
         server = _tmp_server(tmp_path, timeout_s=60.0)
@@ -875,7 +876,6 @@ class TestAsyncUnixServer:
     async def test_inflight_command_not_reaped_past_timeout_then_reaped_when_idle(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_S", 0.02)
         _install_fake_browser_ops(
             monkeypatch, slow_action_delay=0.2, slow_session="busy"
         )
@@ -1183,8 +1183,8 @@ class TestSharedBrowsersAndTenantSessions:
                 )
                 assert isinstance(r, ErrorResponse)
             assert launch_counts == {}
-            assert server._sessions == {}
-            assert server._shared_browsers == {}
+            assert server.registry._sessions == {}
+            assert server.registry._shared_browsers == {}
 
             # Open with empty URL fails before launching or leaving empty state.
             empty_url = await _send_async_command(
@@ -1198,8 +1198,8 @@ class TestSharedBrowsersAndTenantSessions:
                 },
             )
             assert isinstance(empty_url, ErrorResponse)
-            assert server._sessions == {}
-            assert server._shared_browsers == {}
+            assert server.registry._sessions == {}
+            assert server.registry._shared_browsers == {}
 
             # Failed launch rolls back w1 and pool cleanly so retry succeeds.
             fail_open = await _send_async_command(
@@ -1213,8 +1213,8 @@ class TestSharedBrowsersAndTenantSessions:
                 },
             )
             assert isinstance(fail_open, ErrorResponse)
-            assert server._sessions == {}
-            assert server._shared_browsers == {}
+            assert server.registry._sessions == {}
+            assert server.registry._shared_browsers == {}
 
             ok_open = await _send_async_command(
                 server.socket_path,
@@ -1237,7 +1237,6 @@ class TestSharedBrowsersAndTenantSessions:
     async def test_teardown_close_close_tab_last_and_idle_timeout_on_shared_browser(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(server_mod, "IDLE_CHECK_INTERVAL_S", 0.02)
         browser_closes: dict[str, int] = {}
         pages_by_session: dict[str, list[_FakePage]] = {}
         _install_fake_browser_ops(
@@ -1495,3 +1494,47 @@ class TestSharedBrowsersAndTenantSessions:
                     {"id": "cw2", "action": "close", "session": "w2", "params": {}},
                 )
             _ = await asyncio.wait_for(task, timeout=2.0)
+
+
+class TestDaemonRuntimeGuard:
+    def test_contention_raises_without_touching_winner_files_and_keeps_lock(
+        self, tmp_path: Path
+    ) -> None:
+        paths = resolve_runtime_paths(str(tmp_path))
+        with DaemonRuntimeGuard(paths):
+            assert os.path.exists(paths.lock_path)
+            assert os.path.exists(paths.pid_path)
+            pid_inode = os.stat(paths.pid_path).st_ino
+
+            with (
+                pytest.raises(DaemonAlreadyRunningError) as exc_info,
+                DaemonRuntimeGuard(paths),
+            ):
+                pass
+
+            assert exc_info.value.lock_path == paths.lock_path
+            assert exc_info.value.existing_pid == str(os.getpid())
+            assert os.stat(paths.pid_path).st_ino == pid_inode
+
+        assert not os.path.exists(paths.pid_path)
+        assert os.path.exists(paths.lock_path)
+
+
+class TestIdleTimer:
+    async def test_generation_cancellation_prevents_already_queued_callback(
+        self,
+    ) -> None:
+        fired: list[int] = []
+        timer = IdleTimer(0.0, fired.append)
+
+        gen1 = timer.arm()
+        # Cancel immediately after scheduling on the loop: even once call_later(0)
+        # runs on the next tick, the generation mismatch must suppress it.
+        timer.cancel()
+        assert gen1 != timer.generation
+        await asyncio.sleep(0.01)
+        assert fired == []
+
+        gen2 = timer.arm()
+        await asyncio.sleep(0.01)
+        assert fired == [gen2]

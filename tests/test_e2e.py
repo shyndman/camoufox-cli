@@ -558,7 +558,7 @@ class TestE2E:
                     },
                 )
             ).success
-            shared_ctx = server._shared_browsers["pool"].browser.get_context()
+            shared_ctx = server.registry._shared_browsers["pool"].browser.get_context()
             assert len(shared_ctx.pages) == 1
 
             # 2. Second Tenant Session joins same Shared Browser.
@@ -887,7 +887,7 @@ class TestE2E:
 
             assert sessions == expected
             assert thread.is_alive()
-            shared_ctx = server._shared_browsers["pool"].browser.get_context()
+            shared_ctx = server.registry._shared_browsers["pool"].browser.get_context()
             assert len(shared_ctx.pages) == 1
             assert (
                 data(

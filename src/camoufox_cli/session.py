@@ -18,7 +18,12 @@ _MAX_HISTORY: int = 200
 
 
 class Session:
-    """Isolated handle owning Tabs, active Tab, refs, snapshots, and history."""
+    """Isolated handle owning Tabs, active Tab, refs, snapshots, and history.
+
+    A Standalone Session owns a dedicated ``BrowserRuntime``; a Tenant Session
+    borrows a Shared Browser while keeping its own Tab subset, active Tab,
+    ARIA refs, snapshot baselines, and navigation history strictly isolated.
+    """
 
     def __init__(
         self,
@@ -38,8 +43,11 @@ class Session:
         self.refs: RefRegistry = RefRegistry()
         self.snapshots: SnapshotStore = SnapshotStore(session=name)
         self.settle_config: SettleConfig = settle_config
+
         self._tabs: list[Page] = []
         self._active_tab: Page | None = None
+        self._last_tab_sig: frozenset[int] | None = None
+
         # Camoufox spoofs history API for anti-fingerprinting,
         # so we track navigation history per Session ourselves.
         self._history: list[str] = []
@@ -47,26 +55,55 @@ class Session:
 
     @property
     def browser_id(self) -> str:
+        """Backing Browser ID (Session name if Standalone, else share)."""
         return self.browser.browser_id
 
     @property
     def is_shared(self) -> bool:
+        """Whether this Session is attached as a Tenant to a Shared Browser."""
         return self.share is not None
 
     @property
     def has_tabs(self) -> bool:
+        """Whether this Session holds local references to at least one owned Tab."""
         return bool(self._tabs) and self._active_tab is not None
 
     @property
     def is_running(self) -> bool:
+        """Whether the backing Browser is live and this Session owns >= 1 Tab."""
         return self.browser.is_running and self.has_tabs
 
+    def _no_open_tab_error(self) -> RuntimeError:
+        """Build the canonical error raised when acting on a Tab-less Session."""
+        return RuntimeError(
+            f"Session '{self.name}' has no open Tab. Send 'open' command first."
+        )
+
     def live_tabs(self) -> list[Page]:
-        """Return this Session's owned Tabs that still exist in the BrowserContext."""
+        """Return this Session's owned Tabs that still exist in the BrowserContext.
+
+        Owned ``Page`` handles can disappear externally (e.g., ``window.close()``
+        or user closes a Tab manually), so membership is intersected against
+        ``BrowserContext.pages`` rather than trusting ``_tabs`` blindly.
+        """
         if not self.browser.is_running:
             return []
+
         context_pages = self.browser.get_context().pages
         return [p for p in self._tabs if p in context_pages]
+
+    def _require_live_tabs(self) -> list[Page]:
+        """Return live owned Tabs or raise the canonical no-open-Tab error.
+
+        Used by Tab-management operations (switching, closing) that must
+        reconcile against ``BrowserContext.pages`` because Tabs can be closed
+        out-of-band; unlike ``get_page()``, which reads the cached active Tab.
+        """
+        pages = self.live_tabs()
+        if not pages:
+            raise self._no_open_tab_error()
+
+        return pages
 
     async def ensure_tab(
         self, config: BrowserLaunchConfig | None = None, *, headless: bool = True
@@ -91,25 +128,26 @@ class Session:
         return page
 
     def get_page(self) -> Page:
-        """Return this Session's active Tab, or raise if it has no open Tab."""
-        if self._active_tab is None:
-            raise RuntimeError(
-                f"Session '{self.name}' has no open Tab. Send 'open' command first."
-            )
+        """Return this Session's active Tab, or raise if it has no open Tab.
+
+        Checks local Tab bookkeeping rather than ``live_tabs()`` so callers get
+        Playwright's native closed-page errors if an active Tab closed externally.
+        """
+        if not self.has_tabs or self._active_tab is None:
+            raise self._no_open_tab_error()
+
         return self._active_tab
 
     def get_context(self) -> BrowserContext:
         """Return the BrowserContext when this Session owns at least one Tab."""
-        if not self.has_tabs:
-            raise RuntimeError(
-                f"Session '{self.name}' has no open Tab. Send 'open' command first."
-            )
+        _ = self.get_page()
         return self.browser.get_context()
 
     async def get_tabs(self) -> list[Tab]:
-        """List only the Tabs owned by this Session."""
+        """List only the Tabs owned by this Session, marking the active Tab."""
         _ = self.get_context()
         tabs: list[Tab] = []
+
         for i, p in enumerate(self.live_tabs()):
             tabs.append(
                 {
@@ -119,15 +157,40 @@ class Session:
                     "active": p is self._active_tab,
                 }
             )
+
         return tabs
 
+    async def tabs_if_changed(self) -> list[Tab] | None:
+        """Return updated Tab metadata only when the live owned Tab set changed.
+
+        Compares object-id signatures across ``live_tabs()`` so callers can
+        inject updated Tab listings into command responses without querying Page
+        titles on every command.
+        """
+        if not self.is_running:
+            return None
+
+        sig = frozenset(id(p) for p in self.live_tabs())
+        if sig == self._last_tab_sig:
+            return None
+
+        self._last_tab_sig = sig
+        return await self.get_tabs()
+
     async def switch_to_tab(self, index: int) -> Page:
-        """Switch this Session's active Tab to ``index`` within its owned Tabs."""
-        pages = self.live_tabs()
-        if not pages:
-            raise RuntimeError(
-                f"Session '{self.name}' has no open Tab. Send 'open' command first."
-            )
+        """Switch this Session's active Tab to ``index`` within its owned Tabs.
+
+        Side effects:
+            - Sets ``_active_tab`` to the target Tab and raises it in the
+              Browser window via ``target.bring_to_front()``.
+            - When switching to a *different* Tab than currently active, clears
+              ``self.refs`` (ARIA refs belong to the previous Tab's DOM) and
+              calls ``self.reset_history(target.url)`` so back/forward history
+              starts fresh at the newly active Tab. Re-selecting the already
+              active Tab still calls ``bring_to_front()`` while preserving refs
+              and history.
+        """
+        pages = self._require_live_tabs()
         if index < 0 or index >= len(pages):
             raise IndexError(f"Tab index {index} out of range (0-{len(pages) - 1})")
 
@@ -141,41 +204,24 @@ class Session:
             self.reset_history(target.url)
 
         logger.info(
-            "Switched to Tab %d (%s) session=%s browser=%s",
+            "Switched to Tab %d (%s) session=%s browser=%s changed=%s",
             index,
             target.url,
             self.name,
             self.browser_id,
+            changed,
         )
         return target
 
     async def close_current_tab(self) -> bool:
         """Close the active Tab. Return True if a Tab survives, False if last Tab."""
-        pages = self.live_tabs()
-        if not pages:
-            raise RuntimeError(
-                f"Session '{self.name}' has no open Tab. Send 'open' command first."
-            )
-
+        pages = self._require_live_tabs()
         current = self._active_tab
         if current is None or current not in pages:
             return await self._promote_after_external_close(pages)
 
         if len(pages) == 1:
-            only = pages[0]
-            only_url = only.url
-            self._tabs.clear()
-            self._active_tab = None
-
-            await only.close()
-            self.clear_local_state()
-            logger.info(
-                "Closed last Tab (%s) session=%s browser=%s",
-                only_url,
-                self.name,
-                self.browser_id,
-            )
-            return False
+            return await self._close_last_tab(pages[0])
 
         idx = pages.index(current)
         new_idx = idx - 1 if idx > 0 else 1
@@ -197,7 +243,24 @@ class Session:
         )
         return True
 
+    async def _close_last_tab(self, only: Page) -> bool:
+        """Close a Session's sole remaining Tab and wipe its local Session state."""
+        only_url = only.url
+        self._tabs.clear()
+        self._active_tab = None
+
+        await only.close()
+        self.clear_local_state()
+        logger.info(
+            "Closed last Tab (%s) session=%s browser=%s",
+            only_url,
+            self.name,
+            self.browser_id,
+        )
+        return False
+
     async def _promote_after_external_close(self, pages: list[Page]) -> bool:
+        """Recover from external active-Tab closure by promoting the tail Tab."""
         survivor = pages[-1]
         self._tabs = list(pages)
         self._active_tab = survivor
@@ -237,11 +300,11 @@ class Session:
         )
 
     def clear_local_state(self) -> None:
-        """Clear Tabs, history, refs, and snapshot baselines owned by this Session."""
+        """Clear Tabs, history, Tab signature, refs, and snapshots."""
         self._tabs.clear()
         self._active_tab = None
-        self._history.clear()
-        self._history_index = -1
+        self._last_tab_sig = None
+        self.reset_history()
         self.refs.clear()
         self.snapshots.cleanup()
 
@@ -255,11 +318,22 @@ class Session:
             self._history_index = -1
 
     def push_history(self, url: str) -> None:
-        """Record a URL in this Session's navigation history."""
+        """Record a URL in navigation history, capping at ``_MAX_HISTORY``."""
         self._history = self._history[: self._history_index + 1]
         self._history.append(url)
+
         if len(self._history) > _MAX_HISTORY:
+            dropped = len(self._history) - _MAX_HISTORY
             self._history = self._history[-_MAX_HISTORY:]
+            logger.warning(
+                "Navigation history exceeded %d entries for session=%s browser=%s; "
+                + "dropped %d oldest entry(s)",
+                _MAX_HISTORY,
+                self.name,
+                self.browser_id,
+                dropped,
+            )
+
         self._history_index = len(self._history) - 1
 
     async def go_back(self) -> str | None:
