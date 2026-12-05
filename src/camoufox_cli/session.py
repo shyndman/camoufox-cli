@@ -136,6 +136,18 @@ class Session:
         for page in list(self._listened_tabs):
             self._detach_tab_listeners(page)
 
+    def _detach_stale_listeners(self, keep: set[Page]) -> None:
+        """Remove listeners from any tracked Tabs no longer in ``keep``."""
+        for tab in list(self._tabs):
+            if tab not in keep:
+                self._detach_tab_listeners(tab)
+
+    def _promote_survivor(self, survivor: Page) -> None:
+        """Activate ``survivor`` and reset refs and navigation history to it."""
+        self._active_tab = survivor
+        self.refs.clear()
+        self.reset_history(survivor.url)
+
     def _on_popup(self, popup: Page) -> None:
         """Attribute a dynamically opened popup Tab to this Session recursively."""
         if not self.has_tabs:
@@ -180,9 +192,7 @@ class Session:
         if was_active:
             survivor_idx = idx - 1 if idx > 0 else 0
             survivor = self._tabs[survivor_idx]
-            self._active_tab = survivor
-            self.refs.clear()
-            self.reset_history(survivor.url)
+            self._promote_survivor(survivor)
             logger.info(
                 "Active Tab (%s) closed externally; promoted %s "
                 + "(session=%s browser=%s shared=%s remaining_tabs=%d)",
@@ -328,16 +338,11 @@ class Session:
         survivor = pages[new_idx]
 
         remaining = [p for p in pages if p is not current]
-        remaining_set = set(remaining)
-        for tab in list(self._tabs):
-            if tab not in remaining_set:
-                self._detach_tab_listeners(tab)
+        self._detach_stale_listeners(set(remaining))
         self._detach_tab_listeners(current)
 
         self._tabs = remaining
-        self._active_tab = survivor
-        self.refs.clear()
-        self.reset_history(survivor.url)
+        self._promote_survivor(survivor)
 
         await survivor.bring_to_front()
         await current.close()
@@ -369,16 +374,11 @@ class Session:
 
     async def _promote_after_external_close(self, pages: list[Page]) -> bool:
         """Recover from external active-Tab closure by promoting the tail Tab."""
-        live_set = set(pages)
-        for tab in list(self._tabs):
-            if tab not in live_set:
-                self._detach_tab_listeners(tab)
+        self._detach_stale_listeners(set(pages))
 
         survivor = pages[-1]
         self._tabs = list(pages)
-        self._active_tab = survivor
-        self.refs.clear()
-        self.reset_history(survivor.url)
+        self._promote_survivor(survivor)
 
         await survivor.bring_to_front()
         logger.info(

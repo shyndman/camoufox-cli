@@ -301,12 +301,6 @@ class SessionRegistry:
 
         if cmd.share is None:
             browser = BrowserRuntime(browser_id=cmd.session, shared=False)
-            session = Session(
-                name=cmd.session,
-                browser=browser,
-                share=None,
-                on_last_tab_closed=self._on_session_last_tab_closed,
-            )
             entry: SharedBrowser | None = None
         else:
             entry = self._shared_browsers.get(cmd.share)
@@ -315,12 +309,15 @@ class SessionRegistry:
                 entry = SharedBrowser(name=cmd.share, browser=browser)
                 self._shared_browsers[cmd.share] = entry
                 logger.info("Created Shared Browser entry browser=%s", cmd.share)
-            session = Session(
-                name=cmd.session,
-                browser=entry.browser,
-                share=cmd.share,
-                on_last_tab_closed=self._on_session_last_tab_closed,
-            )
+            else:
+                browser = entry.browser
+
+        session = Session(
+            name=cmd.session,
+            browser=browser,
+            share=cmd.share,
+            on_last_tab_closed=self._on_session_last_tab_closed,
+        )
 
         hosted = HostedSession(
             session=session,

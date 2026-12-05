@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast, override
 
 import pytest
+from playwright.async_api import Page
 
 from camoufox_cli.models import (
     ErrorResponse,
@@ -1044,6 +1045,21 @@ async def _await_injected_tabs(
     )
 
 
+def _session_page(server: DaemonServer, session_name: str) -> Page:
+    return server.registry._sessions[session_name].session.get_page()
+
+
+async def _close_popup_via_js(page: Page, *, timeout_s: float = 2.0) -> None:
+    _ = cast(
+        "None",
+        await page.evaluate("() => { setTimeout(() => window.close(), 20); }"),
+    )
+    deadline = time.monotonic() + timeout_s
+    while not page.is_closed() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert page.is_closed()
+
+
 @pytest.mark.integration
 class TestDynamicTabLifecycleE2E:
     """Real-browser E2E tests for popup attribution, external close, and isolation."""
@@ -1225,17 +1241,7 @@ class TestDynamicTabLifecycleE2E:
                     )
                 )
                 assert sw1_p2.snapshot is not None
-                pop2_page = server.registry._sessions["w1"].session.get_page()
-                _ = cast(
-                    "None",
-                    await pop2_page.evaluate(
-                        "() => { setTimeout(() => window.close(), 20); }"
-                    ),
-                )
-                close_deadline = time.monotonic() + 2.0
-                while not pop2_page.is_closed() and time.monotonic() < close_deadline:
-                    await asyncio.sleep(0.02)
-                assert pop2_page.is_closed()
+                await _close_popup_via_js(_session_page(server, "w1"))
 
                 w1_tabs_after_c2 = await _await_injected_tabs(
                     paths.socket_path, "w1", None
@@ -1274,17 +1280,7 @@ class TestDynamicTabLifecycleE2E:
                 )
 
                 # Close Popup 1 externally via JS window.close() -> Opener promoted.
-                pop1_page = server.registry._sessions["w1"].session.get_page()
-                _ = cast(
-                    "None",
-                    await pop1_page.evaluate(
-                        "() => { setTimeout(() => window.close(), 20); }"
-                    ),
-                )
-                close_deadline = time.monotonic() + 2.0
-                while not pop1_page.is_closed() and time.monotonic() < close_deadline:
-                    await asyncio.sleep(0.02)
-                assert pop1_page.is_closed()
+                await _close_popup_via_js(_session_page(server, "w1"))
                 w1_tabs_after_c1 = await _await_injected_tabs(
                     paths.socket_path, "w1", None
                 )
@@ -1293,8 +1289,7 @@ class TestDynamicTabLifecycleE2E:
                 ]
 
                 # Close w1's last Tab externally -> w1 unregisters, pool & w2 survive.
-                w1_page = server.registry._sessions["w1"].session.get_page()
-                await w1_page.close()
+                await _session_page(server, "w1").close()
 
                 deadline = time.monotonic() + 5.0
                 sessions: list[SessionInfo] | None = None
@@ -1331,8 +1326,7 @@ class TestDynamicTabLifecycleE2E:
                 assert w2_alive.tabs is None
 
                 # Close w2's last Tab externally -> Shared Browser closes, daemon exits.
-                w2_page = server.registry._sessions["w2"].session.get_page()
-                await w2_page.close()
+                await _session_page(server, "w2").close()
                 _ = await asyncio.wait_for(daemon_task, timeout=10.0)
                 assert not os.path.exists(paths.socket_path)
                 assert not os.path.exists(paths.pid_path)
@@ -1364,8 +1358,7 @@ class TestDynamicTabLifecycleE2E:
                     )
                 )
 
-                solo_page = server.registry._sessions["solo"].session.get_page()
-                await solo_page.close()
+                await _session_page(server, "solo").close()
 
                 _ = await asyncio.wait_for(daemon_task, timeout=10.0)
                 assert not os.path.exists(paths.socket_path)
