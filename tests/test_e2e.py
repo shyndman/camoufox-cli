@@ -1,15 +1,19 @@
 """End-to-end tests exercising daemon server + socket protocol + real browser."""
 
+import asyncio
 import contextlib
+import http.server
 import json
 import os
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import cast, override
 
 import pytest
+from playwright.async_api import Page
 
 from camoufox_cli.models import (
     ErrorResponse,
@@ -20,7 +24,7 @@ from camoufox_cli.models import (
     response_adapter,
 )
 from camoufox_cli.server import DaemonServer
-from camoufox_cli.types import resolve_runtime_paths
+from camoufox_cli.types import Tab, resolve_runtime_paths
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
 
@@ -925,3 +929,442 @@ class TestE2E:
                         },
                     )
                 thread.join(timeout=10)
+
+
+async def _send_async_command(sock_path: str, command: dict[str, object]) -> Response:
+    reader, writer = await asyncio.open_unix_connection(sock_path)
+    try:
+        writer.write((json.dumps(command) + "\n").encode("utf-8"))
+        await writer.drain()
+        raw = await reader.readuntil(b"\n")
+        return response_adapter.validate_json(raw.decode("utf-8").strip())
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def _wait_for_socket_async(sock_path: str, timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if os.path.exists(sock_path):
+            return
+        await asyncio.sleep(0.05)
+    raise TimeoutError(f"Socket {sock_path} not found after {timeout_s}s")
+
+
+@contextlib.contextmanager
+def _popup_http_server() -> Generator[str]:
+    """Serve opener, nested popup, and peer HTML fixtures over localhost HTTP."""
+    pages: dict[str, bytes] = {
+        "/opener": (
+            b"<!DOCTYPE html><html><head><title>Opener</title></head><body>"
+            b"<h1>Opener</h1>"
+            b"<button type='button' onclick=\"window.open('/popup1')\">"
+            b"Open Popup 1</button></body></html>"
+        ),
+        "/popup1": (
+            b"<!DOCTYPE html><html><head><title>Popup 1</title></head><body>"
+            b"<h1>Popup 1</h1>"
+            b"<button type='button' onclick=\"window.open('/popup2')\">"
+            b"Open Popup 2</button></body></html>"
+        ),
+        "/popup2": (
+            b"<!DOCTYPE html><html><head><title>Popup 2</title></head><body>"
+            b"<h1>Popup 2</h1></body></html>"
+        ),
+        "/peer": (
+            b"<!DOCTYPE html><html><head><title>Peer</title></head><body>"
+            b"<h1>Peer</h1></body></html>"
+        ),
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = pages.get(self.path, b"<h1>Not Found</h1>")
+            self.send_response(200 if self.path in pages else 404)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            _ = self.wfile.write(body)
+
+        @override
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _find_button_ref(snapshot_text: str, label: str) -> str:
+    for line in snapshot_text.splitlines():
+        if "- button" in line and label in line and "[ref=" in line:
+            start = line.index("[ref=") + 5
+            end = line.index("]", start)
+            return "@" + line[start:end]
+    raise ValueError(f"Button {label!r} not found in snapshot:\n{snapshot_text}")
+
+
+async def _await_injected_tabs(
+    sock_path: str,
+    session_name: str,
+    initial_tabs: list[Tab] | None,
+    *,
+    timeout_s: float = 5.0,
+) -> list[Tab]:
+    if initial_tabs is not None:
+        return initial_tabs
+
+    deadline = time.monotonic() + timeout_s
+    idx = 0
+    while time.monotonic() < deadline:
+        idx += 1
+        resp = data(
+            await _send_async_command(
+                sock_path,
+                {
+                    "id": f"poll_{idx}",
+                    "action": "title",
+                    "session": session_name,
+                    "params": {},
+                },
+            )
+        )
+        if resp.tabs is not None:
+            return resp.tabs
+        await asyncio.sleep(0.05)
+
+    raise AssertionError(
+        f"Expected tab-change injection for session '{session_name}' "
+        + f"within {timeout_s}s"
+    )
+
+
+def _session_page(server: DaemonServer, session_name: str) -> Page:
+    return server.registry._sessions[session_name].session.get_page()
+
+
+async def _close_popup_via_js(page: Page, *, timeout_s: float = 2.0) -> None:
+    _ = cast(
+        "None",
+        await page.evaluate("() => { setTimeout(() => window.close(), 20); }"),
+    )
+    deadline = time.monotonic() + timeout_s
+    while not page.is_closed() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert page.is_closed()
+
+
+@pytest.mark.integration
+class TestDynamicTabLifecycleE2E:
+    """Real-browser E2E tests for popup attribution, external close, and isolation."""
+
+    async def test_shared_browser_popups_external_close_and_scoped_tab_injection_e2e(
+        self, tmp_path: Path
+    ) -> None:
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
+        daemon_task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket_async(paths.socket_path)
+
+        try:
+            with _popup_http_server() as base_url:
+                _ = ok(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "ow1",
+                            "action": "open",
+                            "session": "w1",
+                            "share": "pool",
+                            "params": {"url": f"{base_url}/opener"},
+                        },
+                    )
+                )
+                _ = ok(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "ow2",
+                            "action": "open",
+                            "session": "w2",
+                            "share": "pool",
+                            "params": {"url": f"{base_url}/peer"},
+                        },
+                    )
+                )
+
+                # Peer baseline settled: no tab-change injection on steady commands.
+                w2_base = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "t2_base",
+                            "action": "title",
+                            "session": "w2",
+                            "params": {},
+                        },
+                    )
+                )
+                assert w2_base.title == "Peer"
+                assert w2_base.tabs is None
+
+                # Click "Open Popup 1" in w1; verify w1 attribution and w2 isolation.
+                snap1 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "sn1",
+                            "action": "snapshot",
+                            "session": "w1",
+                            "params": {},
+                        },
+                    )
+                ).snapshot
+                assert snap1 is not None
+                btn_p1 = _find_button_ref(snap1, "Open Popup 1")
+                click_p1 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "cp1",
+                            "action": "click",
+                            "session": "w1",
+                            "params": {"ref": btn_p1},
+                        },
+                    )
+                )
+                w1_tabs_1 = await _await_injected_tabs(
+                    paths.socket_path, "w1", click_p1.tabs
+                )
+                assert [t["title"] for t in w1_tabs_1] == ["Opener", "Popup 1"]
+
+                w2_after_p1 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "t2_p1",
+                            "action": "title",
+                            "session": "w2",
+                            "params": {},
+                        },
+                    )
+                )
+                assert w2_after_p1.tabs is None
+                w2_tabs = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "tabs2",
+                            "action": "tabs",
+                            "session": "w2",
+                            "params": {},
+                        },
+                    )
+                ).tabs
+                assert w2_tabs is not None and [t["title"] for t in w2_tabs] == ["Peer"]
+                assert isinstance(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "sw2_err",
+                            "action": "switch",
+                            "session": "w2",
+                            "params": {"index": 1},
+                        },
+                    ),
+                    ErrorResponse,
+                )
+
+                # Switch w1 to Popup 1 and open nested Popup 2.
+                sw1_p1 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "sw1_1",
+                            "action": "switch",
+                            "session": "w1",
+                            "params": {"index": 1},
+                        },
+                    )
+                )
+                assert sw1_p1.snapshot is not None
+                btn_p2 = _find_button_ref(sw1_p1.snapshot, "Open Popup 2")
+                click_p2 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "cp2",
+                            "action": "click",
+                            "session": "w1",
+                            "params": {"ref": btn_p2},
+                        },
+                    )
+                )
+                w1_tabs_2 = await _await_injected_tabs(
+                    paths.socket_path, "w1", click_p2.tabs
+                )
+                assert [t["title"] for t in w1_tabs_2] == [
+                    "Opener",
+                    "Popup 1",
+                    "Popup 2",
+                ]
+
+                w2_after_p2 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "t2_p2",
+                            "action": "title",
+                            "session": "w2",
+                            "params": {},
+                        },
+                    )
+                )
+                assert w2_after_p2.tabs is None
+
+                # Switch w1 to Popup 2 and close it externally via JS window.close().
+                sw1_p2 = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "sw1_2",
+                            "action": "switch",
+                            "session": "w1",
+                            "params": {"index": 2},
+                        },
+                    )
+                )
+                assert sw1_p2.snapshot is not None
+                await _close_popup_via_js(_session_page(server, "w1"))
+
+                w1_tabs_after_c2 = await _await_injected_tabs(
+                    paths.socket_path, "w1", None
+                )
+                assert [(t["title"], t["active"]) for t in w1_tabs_after_c2] == [
+                    ("Opener", False),
+                    ("Popup 1", True),
+                ]
+                assert (
+                    data(
+                        await _send_async_command(
+                            paths.socket_path,
+                            {
+                                "id": "t1_p1",
+                                "action": "title",
+                                "session": "w1",
+                                "params": {},
+                            },
+                        )
+                    ).title
+                    == "Popup 1"
+                )
+                assert (
+                    data(
+                        await _send_async_command(
+                            paths.socket_path,
+                            {
+                                "id": "t2_c2",
+                                "action": "title",
+                                "session": "w2",
+                                "params": {},
+                            },
+                        )
+                    ).tabs
+                    is None
+                )
+
+                # Close Popup 1 externally via JS window.close() -> Opener promoted.
+                await _close_popup_via_js(_session_page(server, "w1"))
+                w1_tabs_after_c1 = await _await_injected_tabs(
+                    paths.socket_path, "w1", None
+                )
+                assert [(t["title"], t["active"]) for t in w1_tabs_after_c1] == [
+                    ("Opener", True)
+                ]
+
+                # Close w1's last Tab externally -> w1 unregisters, pool & w2 survive.
+                await _session_page(server, "w1").close()
+
+                deadline = time.monotonic() + 5.0
+                sessions: list[SessionInfo] | None = None
+                expected = [SessionInfo(name="w2", browser="pool", shared=True)]
+                while time.monotonic() < deadline:
+                    sessions = data(
+                        await _send_async_command(
+                            paths.socket_path,
+                            {"id": "ls_after_w1", "action": "sessions", "params": {}},
+                        )
+                    ).sessions
+                    if sessions == expected:
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert sessions == expected
+                assert not daemon_task.done()
+                shared_ctx = server.registry._shared_browsers[
+                    "pool"
+                ].browser.get_context()
+                assert len(shared_ctx.pages) == 1
+                w2_alive = data(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "t2_alive",
+                            "action": "title",
+                            "session": "w2",
+                            "params": {},
+                        },
+                    )
+                )
+                assert w2_alive.title == "Peer"
+                assert w2_alive.tabs is None
+
+                # Close w2's last Tab externally -> Shared Browser closes, daemon exits.
+                await _session_page(server, "w2").close()
+                _ = await asyncio.wait_for(daemon_task, timeout=10.0)
+                assert not os.path.exists(paths.socket_path)
+                assert not os.path.exists(paths.pid_path)
+                assert os.path.exists(paths.lock_path)
+        finally:
+            if not daemon_task.done():
+                server._request_shutdown("test cleanup")
+                _ = await asyncio.wait_for(daemon_task, timeout=10.0)
+
+    async def test_standalone_external_last_tab_close_shuts_down_daemon_e2e(
+        self, tmp_path: Path
+    ) -> None:
+        paths = resolve_runtime_paths(str(tmp_path))
+        server = DaemonServer(runtime_dir=str(tmp_path), default_timeout_s=300)
+        daemon_task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket_async(paths.socket_path)
+
+        try:
+            with _popup_http_server() as base_url:
+                _ = ok(
+                    await _send_async_command(
+                        paths.socket_path,
+                        {
+                            "id": "o_solo",
+                            "action": "open",
+                            "session": "solo",
+                            "params": {"url": f"{base_url}/peer"},
+                        },
+                    )
+                )
+
+                await _session_page(server, "solo").close()
+
+                _ = await asyncio.wait_for(daemon_task, timeout=10.0)
+                assert not os.path.exists(paths.socket_path)
+                assert not os.path.exists(paths.pid_path)
+                assert os.path.exists(paths.lock_path)
+        finally:
+            if not daemon_task.done():
+                server._request_shutdown("test cleanup")
+                _ = await asyncio.wait_for(daemon_task, timeout=10.0)
