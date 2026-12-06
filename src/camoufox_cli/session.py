@@ -48,7 +48,6 @@ class Session:
         self._on_last_tab_closed: Callable[[Session], None] | None = on_last_tab_closed
 
         self._tabs: list[Page] = []
-        self._listened_tabs: set[Page] = set()
         self._active_tab: Page | None = None
         self._last_tab_sig: frozenset[int] | None = None
 
@@ -115,32 +114,31 @@ class Session:
             return False
 
         self._tabs.append(page)
-        if page not in self._listened_tabs:
-            page.on("popup", self._on_popup)
-            page.on("close", self._on_tab_closed)
-            self._listened_tabs.add(page)
-
+        page.on("popup", self._on_popup)
+        page.on("close", self._on_tab_closed)
         return True
 
-    def _detach_tab_listeners(self, page: Page) -> None:
-        """Remove popup and close listeners from ``page`` if attached."""
-        if page not in self._listened_tabs:
-            return
+    def _detach_tab(self, page: Page) -> int | None:
+        """Remove ``page`` from owned Tabs and detach its popup/close listeners."""
+        if page not in self._tabs:
+            return None
 
-        self._listened_tabs.remove(page)
+        idx = self._tabs.index(page)
+        _ = self._tabs.pop(idx)
         page.remove_listener("popup", self._on_popup)
         page.remove_listener("close", self._on_tab_closed)
+        return idx
 
-    def _detach_all_tab_listeners(self) -> None:
-        """Remove popup and close listeners from all tracked Tabs."""
-        for page in list(self._listened_tabs):
-            self._detach_tab_listeners(page)
+    def _detach_all_tabs(self) -> None:
+        """Detach and remove every Tab currently owned by this Session."""
+        for page in list(self._tabs):
+            _ = self._detach_tab(page)
 
-    def _detach_stale_listeners(self, keep: set[Page]) -> None:
-        """Remove listeners from any tracked Tabs no longer in ``keep``."""
+    def _detach_stale_tabs(self, keep: set[Page]) -> None:
+        """Detach and remove any owned Tabs not present in ``keep``."""
         for tab in list(self._tabs):
             if tab not in keep:
-                self._detach_tab_listeners(tab)
+                _ = self._detach_tab(tab)
 
     def _promote_survivor(self, survivor: Page) -> None:
         """Activate ``survivor`` and reset refs and navigation history to it."""
@@ -167,14 +165,11 @@ class Session:
 
     def _on_tab_closed(self, page: Page) -> None:
         """Remove an externally closed Tab and promote a survivor or tear down."""
-        self._detach_tab_listeners(page)
-        if page not in self._tabs:
-            return
-
         closed_url = page.url
-        idx = self._tabs.index(page)
         was_active = page is self._active_tab
-        _ = self._tabs.pop(idx)
+        idx = self._detach_tab(page)
+        if idx is None:
+            return
 
         if not self._tabs:
             self.clear_local_state()
@@ -338,10 +333,7 @@ class Session:
         survivor = pages[new_idx]
 
         remaining = [p for p in pages if p is not current]
-        self._detach_stale_listeners(set(remaining))
-        self._detach_tab_listeners(current)
-
-        self._tabs = remaining
+        self._detach_stale_tabs(set(remaining))
         self._promote_survivor(survivor)
 
         await survivor.bring_to_front()
@@ -358,8 +350,7 @@ class Session:
     async def _close_last_tab(self, only: Page) -> bool:
         """Close a Session's sole remaining Tab and wipe its local Session state."""
         only_url = only.url
-        self._detach_all_tab_listeners()
-        self._tabs.clear()
+        self._detach_all_tabs()
         self._active_tab = None
 
         await only.close()
@@ -374,10 +365,9 @@ class Session:
 
     async def _promote_after_external_close(self, pages: list[Page]) -> bool:
         """Recover from external active-Tab closure by promoting the tail Tab."""
-        self._detach_stale_listeners(set(pages))
+        self._detach_stale_tabs(set(pages))
 
         survivor = pages[-1]
-        self._tabs = list(pages)
         self._promote_survivor(survivor)
 
         await survivor.bring_to_front()
@@ -392,8 +382,7 @@ class Session:
     async def close_tabs(self) -> None:
         """Close all live Tabs owned by this Session and clear local state."""
         pages = list(self.live_tabs())
-        self._detach_all_tab_listeners()
-        self._tabs.clear()
+        self._detach_all_tabs()
         self._active_tab = None
 
         for page in pages:
@@ -418,8 +407,7 @@ class Session:
 
     def clear_local_state(self) -> None:
         """Clear Tabs, history, Tab signature, refs, and snapshots."""
-        self._detach_all_tab_listeners()
-        self._tabs.clear()
+        self._detach_all_tabs()
         self._active_tab = None
         self._last_tab_sig = None
         self.reset_history()

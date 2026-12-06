@@ -45,6 +45,12 @@ class _StubPage:
         self.url: str = url
         self._title: str = title
 
+    def on(self, event: str, fn: object) -> None:
+        del event, fn
+
+    def remove_listener(self, event: str, fn: object) -> None:
+        del event, fn
+
     async def title(self) -> str:
         return self._title
 
@@ -164,10 +170,10 @@ class TestInjectTabChanges:
         runtime._context = cast(BrowserContext, cast(object, _StubContext([p1, p2])))
 
         s1 = Session(name="w1", browser=runtime, share="pool")
-        s1._tabs = [cast(Page, cast(object, p1))]
+        _ = s1._attach_tab(cast(Page, cast(object, p1)))
         s1._active_tab = cast(Page, cast(object, p1))
         s2 = Session(name="w2", browser=runtime, share="pool")
-        s2._tabs = [cast(Page, cast(object, p2))]
+        _ = s2._attach_tab(cast(Page, cast(object, p2)))
         s2._active_tab = cast(Page, cast(object, p2))
 
         r1, r2 = _ok(), _ok()
@@ -184,7 +190,7 @@ class TestInjectTabChanges:
         # Opening a second tab in w1 does NOT trigger tab-change injection in w2.
         p1b = _StubPage("https://w1b", "W1b")
         cast(_StubContext, cast(object, runtime.get_context())).pages.append(p1b)
-        s1._tabs.append(cast(Page, cast(object, p1b)))
+        _ = s1._attach_tab(cast(Page, cast(object, p1b)))
 
         r2_next = _ok()
         await _inject_tab_changes(s2, r2_next)

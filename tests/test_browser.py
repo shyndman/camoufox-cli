@@ -86,7 +86,8 @@ def _session_with_pages(
     runtime._camoufox = cast(AsyncCamoufox, object())
     runtime._context = cast(BrowserContext, cast(object, FakeContext(pages)))
     session = Session(name=name, browser=runtime, share=share)
-    session._tabs = [cast(Page, cast(object, p)) for p in owned]
+    for page in owned:
+        _ = session._attach_tab(cast(Page, cast(object, page)))
     session._active_tab = cast(Page, cast(object, active))
     return session
 
@@ -245,7 +246,7 @@ class TestBrowserRuntimeAndSessionTabs:
 
         s1 = _session_with_pages(all_pages, [p1, p2], p1, name="w1", share="pool")
         s2 = Session(name="w2", browser=s1.browser, share="pool")
-        s2._tabs = [cast(Page, cast(object, other))]
+        _ = s2._attach_tab(cast(Page, cast(object, other)))
         s2._active_tab = cast(Page, cast(object, other))
 
         tabs1 = await s1.get_tabs()
@@ -627,7 +628,8 @@ class TestPopupAttributionAndExternalClose:
 
         assert closed == [pair.s1]
         assert pair.s1.has_tabs is False
-        assert pair.s1._listened_tabs == set()
+        assert pair.s1._tabs == []
+        assert not any(pair.p1._listeners.values())
         assert pair.s1.refs.resolve("@e1") is None
         assert pair.s1._history == []
         assert pair.s1._last_tab_sig is None
@@ -652,8 +654,11 @@ class TestPopupAttributionAndExternalClose:
             await pair.s2.close_tabs()
 
         assert closed == []
-        assert pair.s1._listened_tabs == set()
-        assert pair.s2._listened_tabs == set()
+        assert pair.s1._tabs == []
+        assert pair.s2._tabs == []
+        assert not any(pair.p1._listeners.values())
+        assert not any(pop1._listeners.values())
+        assert not any(pair.p2._listeners.values())
         assert "closed externally" not in caplog.text
 
     async def test_duplicate_events_and_popup_after_clear_are_ignored(
