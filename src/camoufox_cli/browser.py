@@ -7,7 +7,8 @@ import logging
 import os
 import shutil
 import tempfile
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import NamedTuple, Protocol
 
 from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import Browser, BrowserContext, Page
@@ -60,6 +61,85 @@ class _InitialPage(NamedTuple):
     page: Page
 
 
+@dataclass(frozen=True)
+class BrowserLaunchRequest:
+    """Resolved launch parameters passed to a ``BrowserLauncher`` adapter."""
+
+    browser_id: str
+    shared: bool
+    config: BrowserLaunchConfig
+    launch_kwargs: dict[str, object]
+
+
+class LaunchedBrowser(Protocol):
+    """Handle to a running Browser owned by ``BrowserRuntime``."""
+
+    @property
+    def context(self) -> BrowserContext: ...
+
+    async def close(self) -> None: ...
+
+
+class BrowserLaunchResult(NamedTuple):
+    """Result returned by ``BrowserLauncher.launch``."""
+
+    browser: LaunchedBrowser
+    initial_page: Page
+
+
+class BrowserLauncher(Protocol):
+    """Injectable seam for launching a Browser and obtaining its initial Tab."""
+
+    async def launch(self, request: BrowserLaunchRequest) -> BrowserLaunchResult: ...
+
+
+class _CamoufoxLaunchedBrowser:
+    """Production ``LaunchedBrowser`` wrapping an entered ``AsyncCamoufox``."""
+
+    def __init__(self, camoufox: AsyncCamoufox, context: BrowserContext) -> None:
+        self._camoufox: AsyncCamoufox = camoufox
+        self._context: BrowserContext = context
+
+    @property
+    def context(self) -> BrowserContext:
+        return self._context
+
+    async def close(self) -> None:
+        _ = await self._camoufox.__aexit__(None, None, None)
+
+
+class CamoufoxLauncher:
+    """Production ``BrowserLauncher`` checking the binary and starting Camoufox."""
+
+    async def launch(self, request: BrowserLaunchRequest) -> BrowserLaunchResult:
+        _ensure_browser_installed()
+
+        camoufox = AsyncCamoufox(**request.launch_kwargs)
+        result = await camoufox.__aenter__()
+        try:
+            initial = await _resolve_initial_context_page(result)
+        except Exception:
+            try:
+                _ = await camoufox.__aexit__(None, None, None)
+            except Exception:
+                logger.warning(
+                    "Error closing Camoufox after initial page failure "
+                    + "(browser=%s shared=%s)",
+                    request.browser_id,
+                    request.shared,
+                    exc_info=True,
+                )
+            raise
+
+        return BrowserLaunchResult(
+            browser=_CamoufoxLaunchedBrowser(camoufox, initial.context),
+            initial_page=initial.page,
+        )
+
+
+DEFAULT_BROWSER_LAUNCHER: BrowserLauncher = CamoufoxLauncher()
+
+
 async def _resolve_initial_context_page(
     result: Browser | BrowserContext,
 ) -> _InitialPage:
@@ -88,11 +168,16 @@ class BrowserRuntime:
         geoip: bool = True,
         locale: str | None = None,
         clone_from: str | None = None,
+        browser_launcher: BrowserLauncher | None = None,
     ) -> None:
         self.browser_id: str = browser_id
         self.shared: bool = shared
-        self._camoufox: AsyncCamoufox | None = None
-        self._context: BrowserContext | None = None
+        self._launcher: BrowserLauncher = (
+            browser_launcher
+            if browser_launcher is not None
+            else DEFAULT_BROWSER_LAUNCHER
+        )
+        self._launched: LaunchedBrowser | None = None
         self._default_config: BrowserLaunchConfig = BrowserLaunchConfig(
             persistent=persistent,
             proxy=proxy,
@@ -149,7 +234,7 @@ class BrowserRuntime:
     ) -> Page:
         """Launch the Browser if stopped and return the initial Tab, else open a Tab."""
         async with self._launch_lock:
-            if self._camoufox is None:
+            if self._launched is None:
                 effective = (
                     config.resolve(self._default_config)
                     if config is not None
@@ -169,10 +254,7 @@ class BrowserRuntime:
             return page
 
     async def _launch_unlocked(self, config: BrowserLaunchConfig) -> Page:
-        _ensure_browser_installed()
-
-        camoufox: AsyncCamoufox | None = None
-        entered = False
+        launched: LaunchedBrowser | None = None
         try:
             profile_dir = (
                 await self._prepare_clone_dir(config.clone_from)
@@ -180,6 +262,12 @@ class BrowserRuntime:
                 else config.persistent
             )
             kwargs = await self._build_launch_kwargs(config, profile_dir=profile_dir)
+            request = BrowserLaunchRequest(
+                browser_id=self.browser_id,
+                shared=self.shared,
+                config=config,
+                launch_kwargs=kwargs,
+            )
 
             logger.info(
                 "Launching Browser browser=%s shared=%s "
@@ -190,13 +278,10 @@ class BrowserRuntime:
                 bool(config.persistent),
                 config.clone_from is not None,
             )
-            camoufox = AsyncCamoufox(**kwargs)
-            result = await camoufox.__aenter__()
-            entered = True
+            launch_result = await self._launcher.launch(request)
+            launched = launch_result.browser
 
-            initial = await _resolve_initial_context_page(result)
-            self._camoufox = camoufox
-            self._context = initial.context
+            self._launched = launched
             self._launch_config = config
             logger.info(
                 "Browser launched browser=%s shared=%s (headless=%s, persistent=%s, "
@@ -210,7 +295,7 @@ class BrowserRuntime:
                 config.locale,
                 config.clone_from is not None,
             )
-            return initial.page
+            return launch_result.initial_page
         except Exception:
             logger.warning(
                 "Browser launch failed for browser=%s shared=%s; "
@@ -219,7 +304,7 @@ class BrowserRuntime:
                 self.shared,
                 exc_info=True,
             )
-            await self._rollback_launch(camoufox if entered else None)
+            await self._rollback_launch(launched)
             raise
 
     async def _prepare_clone_dir(self, clone_from: str) -> str:
@@ -277,13 +362,13 @@ class BrowserRuntime:
 
     async def _teardown_browser(
         self,
-        camoufox: AsyncCamoufox | None,
+        launched: LaunchedBrowser | None,
         *,
         teardown_reason: str,
     ) -> None:
-        if camoufox is not None:
+        if launched is not None:
             try:
-                _ = await camoufox.__aexit__(None, None, None)
+                await launched.close()
             except Exception:
                 logger.warning(
                     "Error closing Browser during %s (browser=%s shared=%s)",
@@ -293,14 +378,13 @@ class BrowserRuntime:
                     exc_info=True,
                 )
 
-        self._camoufox = None
-        self._context = None
+        self._launched = None
         self._launch_config = None
         self._cleanup_ephemeral_dir()
 
-    async def _rollback_launch(self, camoufox: AsyncCamoufox | None) -> None:
+    async def _rollback_launch(self, launched: LaunchedBrowser | None) -> None:
         await self._teardown_browser(
-            camoufox,
+            launched,
             teardown_reason="launch rollback",
         )
 
@@ -318,16 +402,16 @@ class BrowserRuntime:
 
     def get_context(self) -> BrowserContext:
         """Return the BrowserContext, or raise if the Browser has not launched."""
-        if self._context is None:
+        if self._launched is None:
             raise RuntimeError("Browser not launched. Send 'open' command first.")
-        return self._context
+        return self._launched.context
 
     async def close(self) -> None:
         """Close the Browser, delete any ephemeral clone dir, and clear state."""
         async with self._launch_lock:
-            was_running = self._camoufox is not None
+            was_running = self._launched is not None
             await self._teardown_browser(
-                self._camoufox,
+                self._launched,
                 teardown_reason="close",
             )
             if was_running:
@@ -339,7 +423,7 @@ class BrowserRuntime:
 
     @property
     def is_running(self) -> bool:
-        return self._camoufox is not None and self._context is not None
+        return self._launched is not None
 
     @property
     def launch_config(self) -> BrowserLaunchConfig | None:

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import NamedTuple, cast, override
 
 import pytest
-from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import BrowserContext, Page
 from pydantic import ValidationError
 
@@ -104,6 +103,18 @@ class FakeContext:
         return self._pages
 
 
+class _StubLaunchedBrowser:
+    def __init__(self, context: BrowserContext) -> None:
+        self._context: BrowserContext = context
+
+    @property
+    def context(self) -> BrowserContext:
+        return self._context
+
+    async def close(self) -> None:
+        pass
+
+
 def _session_with_pages(
     pages: list[FakePage],
     owned: list[FakePage],
@@ -115,8 +126,9 @@ def _session_with_pages(
     runtime = BrowserRuntime(browser_id=share or name, shared=share is not None)
     # Duck-typed fakes stand in for the real Playwright objects; cast through
     # object since the fakes only implement the slice of API these tests touch.
-    runtime._camoufox = cast(AsyncCamoufox, object())
-    runtime._context = cast(BrowserContext, cast(object, FakeContext(pages)))
+    runtime._launched = _StubLaunchedBrowser(
+        cast(BrowserContext, cast(object, FakeContext(pages)))
+    )
     session = Session(name=name, browser=runtime, share=share)
     for page in owned:
         _ = session._attach_tab(cast(Page, cast(object, page)))
@@ -467,7 +479,7 @@ class TestLaunchConfigCloneAndRollback:
 
         assert aexit_calls == 1
         assert runtime.is_running is False
-        assert runtime._context is None
+        assert runtime._launched is None
         assert runtime.launch_config is None
 
     async def test_concurrent_launch_serialized_by_lock(
@@ -543,8 +555,7 @@ def _make_shared_session_pair(
     """Create two Tenant Sessions on one Shared Browser wired via ``ensure_tab``."""
     ctx = FakeContext([])
     runtime = BrowserRuntime(browser_id="pool", shared=True)
-    runtime._camoufox = cast(AsyncCamoufox, object())
-    runtime._context = cast(BrowserContext, cast(object, ctx))
+    runtime._launched = _StubLaunchedBrowser(cast(BrowserContext, cast(object, ctx)))
 
     p1 = FakePage("https://w1.test", "W1", context=ctx)
     p2 = FakePage("https://w2.test", "W2", context=ctx)

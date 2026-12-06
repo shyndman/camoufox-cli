@@ -15,12 +15,14 @@ import os
 import signal
 from collections.abc import Generator
 
+from .browser import BrowserLauncher
 from .commands import parse_command_model
 from .foundation.runtime_guard import (
     DaemonAlreadyRunningError,
     DaemonRuntimeGuard,
 )
 from .models import ErrorResponse, Response
+from .observation import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .protocol import error_response, parse_command, serialize_response
 from .registry import SessionRegistry
 from .types import (
@@ -47,6 +49,8 @@ class DaemonServer:
         *,
         runtime_dir: str = DEFAULT_RUNTIME_DIR,
         default_timeout_s: float = DEFAULT_IDLE_TIMEOUT,
+        browser_launcher: BrowserLauncher | None = None,
+        settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
     ) -> None:
         self.paths: RuntimePaths = resolve_runtime_paths(runtime_dir)
         self.default_timeout_s: float = default_timeout_s
@@ -54,6 +58,8 @@ class DaemonServer:
         self.registry: SessionRegistry = SessionRegistry(
             default_timeout_s=default_timeout_s,
             on_shutdown=self._request_shutdown,
+            browser_launcher=browser_launcher,
+            settle_config=settle_config,
         )
 
     @property

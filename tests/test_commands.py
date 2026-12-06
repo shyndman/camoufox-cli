@@ -277,6 +277,18 @@ class _CapturedOpenCall(NamedTuple):
     session_name: str | None
 
 
+class _StubLaunchedBrowser:
+    def __init__(self, context: BrowserContext) -> None:
+        self._context: BrowserContext = context
+
+    @property
+    def context(self) -> BrowserContext:
+        return self._context
+
+    async def close(self) -> None:
+        pass
+
+
 class TestOpenFailure:
     async def test_open_fails_loudly_when_browser_or_tab_has_been_closed(
         self, monkeypatch: pytest.MonkeyPatch
@@ -359,8 +371,7 @@ class TestOpenFailure:
             captured.append(
                 _CapturedOpenCall(launch_config=config, session_name=session_name)
             )
-            runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
-            runtime._context = object()  # pyright: ignore[reportAttributeAccessIssue]
+            runtime._launched = _StubLaunchedBrowser(cast(BrowserContext, object()))
             return cast(Page, cast(object, page))
 
         monkeypatch.setattr(runtime, "open_initial_or_new_tab", _open_tab)
@@ -390,8 +401,7 @@ class TestOpenFailure:
         runtime = BrowserRuntime(browser_id="solo")
 
         async def _fake_launch_unlocked(config: BrowserLaunchConfig) -> Page:
-            runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
-            runtime._context = cast(BrowserContext, object())
+            runtime._launched = _StubLaunchedBrowser(cast(BrowserContext, object()))
             runtime._launch_config = config
             return cast(Page, cast(object, page))
 
@@ -457,8 +467,9 @@ class TestOpenFailure:
 
         p = _ClosablePage()
         runtime = BrowserRuntime(browser_id="pool", shared=True)
-        runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
-        runtime._context = cast(object, _Ctx([p]))  # pyright: ignore[reportAttributeAccessIssue]
+        runtime._launched = _StubLaunchedBrowser(
+            cast(BrowserContext, cast(object, _Ctx([p])))
+        )
         session = Session(name="w1", browser=runtime, share="pool")
         _ = session._attach_tab(cast(Page, cast(object, p)))
         session._active_tab = cast(Page, cast(object, p))
@@ -599,8 +610,7 @@ def _make_observed_session(
         session_name: str | None = None,
     ) -> Page:
         del config, session_name
-        runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
-        runtime._context = cast(BrowserContext, object())
+        runtime._launched = _StubLaunchedBrowser(cast(BrowserContext, object()))
         return cast(Page, cast(object, page))
 
     monkeypatch.setattr(runtime, "open_initial_or_new_tab", _open_tab)
