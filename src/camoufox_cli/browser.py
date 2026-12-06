@@ -13,13 +13,13 @@ from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import Browser, BrowserContext, Page
 
 from .identity import load_or_create, to_launch_kwargs
-from .proxy import parse_proxy_settings
-from .types import (
-    DEFAULT_SESSION,
+from .launch_config import (
     BrowserLaunchConfig,
     BrowserLaunchOptions,
-    ProxySettings,
+    LaunchConfigConflictError,
 )
+from .proxy import parse_proxy_settings
+from .types import DEFAULT_SESSION, ProxySettings
 
 logger = logging.getLogger(__name__)
 
@@ -54,37 +54,6 @@ def _clone_profile_dir(source_dir: str, target_dir: str) -> None:
         ignore=shutil.ignore_patterns(*PROFILE_LOCK_FILES),
         dirs_exist_ok=True,
     )
-
-
-class LaunchConfigConflictError(ValueError):
-    """Raised when an ``open`` command passes conflicting Browser launch flags."""
-
-    def __init__(
-        self,
-        *,
-        browser_id: str,
-        shared: bool,
-        conflicts: tuple[str, ...],
-    ) -> None:
-        self.browser_id: str = browser_id
-        self.shared: bool = shared
-        self.conflicts: tuple[str, ...] = conflicts
-
-        kind = "Shared Browser" if shared else "Browser"
-        verb = "conflict" if len(conflicts) > 1 else "conflicts"
-        super().__init__(
-            f"Launch flag conflict on running {kind} '{browser_id}': "
-            + f"{', '.join(conflicts)} {verb} with its active launch configuration."
-        )
-
-
-def _validate_launch_config(config: BrowserLaunchConfig) -> None:
-    if config.clone_from is not None and config.persistent is not None:
-        raise ValueError("--clone-from conflicts with --persistent/--user-data-dir")
-    if config.clone_from is not None and not os.path.isdir(config.clone_from):
-        raise FileNotFoundError(
-            f"Clone source profile directory not found: {config.clone_from}"
-        )
 
 
 class _InitialPage(NamedTuple):
@@ -202,7 +171,6 @@ class BrowserRuntime:
 
     async def _launch_unlocked(self, config: BrowserLaunchConfig) -> Page:
         _ensure_browser_installed()
-        _validate_launch_config(config)
 
         camoufox: AsyncCamoufox | None = None
         entered = False

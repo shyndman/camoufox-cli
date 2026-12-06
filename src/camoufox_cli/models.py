@@ -22,10 +22,10 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
+from .launch_config import BrowserLaunchOptions
 from .types import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_SESSION,
-    BrowserLaunchOptions,
     Tab,
 )
 

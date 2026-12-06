@@ -8,10 +8,11 @@ from collections.abc import Callable
 from playwright.async_api import BrowserContext, Page
 
 from .browser import BrowserRuntime
+from .launch_config import BrowserLaunchOptions
 from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .refs import RefRegistry
 from .snapshots import SnapshotStore
-from .types import DEFAULT_SESSION, BrowserLaunchOptions, Tab
+from .types import DEFAULT_SESSION, Tab
 
 logger = logging.getLogger(__name__)
 

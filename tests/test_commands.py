@@ -11,14 +11,14 @@ from playwright.async_api import BrowserContext, Page
 
 from camoufox_cli.browser import BrowserRuntime
 from camoufox_cli.commands import execute
-from camoufox_cli.models import ErrorResponse, OkResponse
-from camoufox_cli.session import Session
-from camoufox_cli.types import (
+from camoufox_cli.launch_config import (
     FLAG_HEADED,
     FLAG_LOCALE,
     BrowserLaunchConfig,
     BrowserLaunchOptions,
 )
+from camoufox_cli.models import ErrorResponse, OkResponse
+from camoufox_cli.session import Session
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
 

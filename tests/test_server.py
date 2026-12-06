@@ -17,10 +17,20 @@ from playwright.async_api import BrowserContext, Page
 
 import camoufox_cli.commands as commands_mod
 import camoufox_cli.registry as registry_mod
-from camoufox_cli.browser import BrowserRuntime, LaunchConfigConflictError
+from camoufox_cli.browser import BrowserRuntime
 from camoufox_cli.foundation.runtime_guard import (
     DaemonAlreadyRunningError,
     DaemonRuntimeGuard,
+)
+from camoufox_cli.launch_config import (
+    FLAG_CLONE_FROM,
+    FLAG_HEADED,
+    FLAG_LOCALE,
+    FLAG_NO_GEOIP,
+    FLAG_PERSISTENT,
+    FLAG_PROXY,
+    BrowserLaunchConfig,
+    LaunchConfigConflictError,
 )
 from camoufox_cli.models import (
     CloseCommand,
@@ -37,17 +47,7 @@ from camoufox_cli.protocol import error_response, ok_response
 from camoufox_cli.registry import IdleTimer, _inject_tab_changes
 from camoufox_cli.server import DaemonServer
 from camoufox_cli.session import Session
-from camoufox_cli.types import (
-    FLAG_CLONE_FROM,
-    FLAG_HEADED,
-    FLAG_LOCALE,
-    FLAG_NO_GEOIP,
-    FLAG_PERSISTENT,
-    FLAG_PROXY,
-    BrowserLaunchConfig,
-    Tab,
-    resolve_runtime_paths,
-)
+from camoufox_cli.types import Tab, resolve_runtime_paths
 
 
 class _StubPage:
@@ -2154,7 +2154,9 @@ class TestLaunchFlagConflicts:
             assert pages_by_session["w1"][0].url == "https://w1.test"
 
             # Shared Browser launched with --clone-from checks matching & conflicting.
-            seed_dir = str(tmp_path / "seed")
+            seed_path = tmp_path / "seed"
+            seed_path.mkdir()
+            seed_dir = str(seed_path)
             r_clone = await _send_async_command(
                 server.socket_path,
                 {
