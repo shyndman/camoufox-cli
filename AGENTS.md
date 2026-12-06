@@ -5,7 +5,8 @@ You **MUST**:
 
 ### Issue tracker
 
-Issues live at `shyndman/camoufox-cli. `Use `gh issue`.   Read `docs/agents/issue-tracker.md` before issue operations.
+Issues live at `shyndman/camoufox-cli. `Use `ghx issue`.   Read `docs/agents/issue-tracker.md` before issue operations.
+We use conventional commits, without capitalization of the first word.
 
 ### Triage labels
 
