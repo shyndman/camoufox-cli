@@ -403,7 +403,7 @@ def _install_fake_browser_ops(
                     return error_response(command.id, "Missing 'url' parameter")
                 try:
                     page = await session.ensure_tab(
-                        launch_options=command.params.launch_options()
+                        config=command.params.launch_config()
                     )
                 except LaunchConfigConflictError as e:
                     return error_response(command.id, str(e))
@@ -2009,13 +2009,15 @@ class TestLaunchFlagConflicts:
             assert pages_by_session["solo"][0].url == "https://three.test"
 
             # Every conflicting explicit flag fails loudly without navigating.
+            solo_seed = tmp_path / "seed"
+            solo_seed.mkdir()
             conflict_cases: list[tuple[dict[str, object], str]] = [
                 ({"headless": True}, FLAG_HEADED),
                 ({"persistent": str(tmp_path / "other")}, FLAG_PERSISTENT),
                 ({"proxy": "http://127.0.0.1:9090"}, FLAG_PROXY),
                 ({"geoip": True}, FLAG_NO_GEOIP),
                 ({"locale": "fr-FR"}, FLAG_LOCALE),
-                ({"clone_from": str(tmp_path / "seed")}, FLAG_CLONE_FROM),
+                ({"clone_from": str(solo_seed)}, FLAG_CLONE_FROM),
             ]
             with caplog.at_level(logging.WARNING, logger="camoufox_cli.browser"):
                 for i, (override, expected_flag) in enumerate(conflict_cases):
@@ -2181,6 +2183,8 @@ class TestLaunchFlagConflicts:
             )
             assert isinstance(r_clone_match, OkResponse)
 
+            other_seed = tmp_path / "other-seed"
+            other_seed.mkdir()
             r_clone_bad = await _send_async_command(
                 server.socket_path,
                 {
@@ -2190,7 +2194,7 @@ class TestLaunchFlagConflicts:
                     "share": "cloned_pool",
                     "params": {
                         "url": "https://c3.test",
-                        "clone_from": str(tmp_path / "other-seed"),
+                        "clone_from": str(other_seed),
                     },
                 },
             )

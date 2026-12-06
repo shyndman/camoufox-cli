@@ -15,7 +15,6 @@ from camoufox_cli.launch_config import (
     FLAG_HEADED,
     FLAG_LOCALE,
     BrowserLaunchConfig,
-    BrowserLaunchOptions,
 )
 from camoufox_cli.models import ErrorResponse, OkResponse
 from camoufox_cli.session import Session
@@ -255,7 +254,7 @@ class _StubOpenPage:
 
 
 class _CapturedOpenCall(NamedTuple):
-    launch_options: BrowserLaunchOptions | None
+    launch_config: BrowserLaunchConfig | None
     session_name: str | None
 
 
@@ -269,12 +268,12 @@ class TestOpenFailure:
         close_calls = 0
 
         async def _open_tab(
-            launch_options: BrowserLaunchOptions | None = None,
+            config: BrowserLaunchConfig | None = None,
             *,
             session_name: str | None = None,
         ) -> Page:
             nonlocal launch_calls
-            del launch_options, session_name
+            del config, session_name
             launch_calls += 1
             return cast(Page, cast(object, closed_page))
 
@@ -297,7 +296,7 @@ class TestOpenFailure:
         assert close_calls == 0
 
     @pytest.mark.parametrize(
-        ("extra_params", "expected_options"),
+        ("extra_params", "expected_config", "expected_fields_set"),
         [
             (
                 {
@@ -308,7 +307,7 @@ class TestOpenFailure:
                     "geoip": False,
                     "locale": "fr-FR",
                 },
-                BrowserLaunchOptions(
+                BrowserLaunchConfig(
                     headless=False,
                     persistent="/tmp/prof",
                     proxy="http://127.0.0.1:8888",
@@ -316,15 +315,17 @@ class TestOpenFailure:
                     locale="fr-FR",
                     clone_from=None,
                 ),
+                frozenset({"headless", "persistent", "proxy", "geoip", "locale"}),
             ),
-            ({}, BrowserLaunchOptions()),
+            ({}, BrowserLaunchConfig(), frozenset[str]()),
         ],
     )
     async def test_open_passes_launch_config_to_browser_runtime(
         self,
         monkeypatch: pytest.MonkeyPatch,
         extra_params: dict[str, object],
-        expected_options: BrowserLaunchOptions,
+        expected_config: BrowserLaunchConfig,
+        expected_fields_set: frozenset[str],
     ) -> None:
         runtime = BrowserRuntime(browser_id="cfg")
         session = Session(name="cfg", browser=runtime)
@@ -332,14 +333,12 @@ class TestOpenFailure:
         page = _StubOpenPage()
 
         async def _open_tab(
-            launch_options: BrowserLaunchOptions | None = None,
+            config: BrowserLaunchConfig | None = None,
             *,
             session_name: str | None = None,
         ) -> Page:
             captured.append(
-                _CapturedOpenCall(
-                    launch_options=launch_options, session_name=session_name
-                )
+                _CapturedOpenCall(launch_config=config, session_name=session_name)
             )
             runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
             runtime._context = object()  # pyright: ignore[reportAttributeAccessIssue]
@@ -358,8 +357,10 @@ class TestOpenFailure:
         )
         assert isinstance(resp, OkResponse)
         assert captured == [
-            _CapturedOpenCall(launch_options=expected_options, session_name="cfg")
+            _CapturedOpenCall(launch_config=expected_config, session_name="cfg")
         ]
+        assert captured[0].launch_config is not None
+        assert captured[0].launch_config.model_fields_set == expected_fields_set
 
     async def test_open_rejects_conflicting_flags_on_active_session_without_navigating(
         self,
