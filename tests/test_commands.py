@@ -2,7 +2,8 @@
 
 import logging
 import os
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import NamedTuple, cast
 
@@ -17,9 +18,27 @@ from camoufox_cli.launch_config import (
     BrowserLaunchConfig,
 )
 from camoufox_cli.models import ErrorResponse, OkResponse
+from camoufox_cli.observation import SettleConfig
 from camoufox_cli.session import Session
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
+
+
+def _find_ref(snapshot: str, role: str, *, name: str | None = None) -> str:
+    """Extract the first ``@eN`` ref matching ``role`` (and optional ``name``)."""
+    name_part = (
+        rf'\s+"{re.escape(name)}"' if name is not None else r'(?:\s+"(?:[^"\\]|\\.)*")?'
+    )
+    pattern = re.compile(
+        rf"^\s*-\s+{re.escape(role)}{name_part}(?:\s+\[[^\]]+\])*?\s+\[ref=(e\d+)\]"
+    )
+    for line in snapshot.splitlines():
+        match = pattern.match(line)
+        if match:
+            return f"@{match.group(1)}"
+    raise AssertionError(
+        f"No ref found for role={role!r} name={name!r} in snapshot:\n{snapshot}"
+    )
 
 
 class TestDispatch:
@@ -452,6 +471,359 @@ class TestOpenFailure:
         assert session.has_tabs is False
 
 
+class _CommandClock:
+    def __init__(self) -> None:
+        self.now_s: float = 50.0
+        self._scheduled: list[tuple[float, Callable[[], None]]] = []
+
+    def monotonic(self) -> float:
+        return self.now_s
+
+    def schedule(self, delay_ms: int, fn: Callable[[], None]) -> None:
+        self._scheduled.append((self.now_s + delay_ms / 1000.0, fn))
+        self._scheduled.sort(key=lambda item: item[0])
+
+    def advance(self, ms: float) -> None:
+        target_s = self.now_s + ms / 1000.0
+        while self._scheduled and self._scheduled[0][0] <= target_s + 1e-9:
+            at_s, fn = self._scheduled.pop(0)
+            self.now_s = max(self.now_s, at_s)
+            fn()
+        self.now_s = target_s
+
+
+class _PostSettleLocator:
+    def __init__(
+        self,
+        page: "_PostSettlePage",
+        selector: str,
+    ) -> None:
+        self._page: _PostSettlePage = page
+        self._selector: str = selector
+
+    async def aria_snapshot(self, *, mode: str = "default") -> str:
+        assert mode == "ai"
+        return self._page.aria_snapshots[self._page.url]
+
+    async def evaluate(self, js: str) -> object:
+        del js
+        return None
+
+    async def click(self, *, force: bool = False) -> None:
+        assert force is True
+        if self._page.on_click is not None:
+            self._page.on_click()
+
+
+class _PostSettlePage:
+    def __init__(self, clock: _CommandClock) -> None:
+        self.clock: _CommandClock = clock
+        self.url: str = "about:blank"
+        self.titles: dict[str, str] = {}
+        self.aria_snapshots: dict[str, str] = {}
+        self.title_calls: int = 0
+        self.goto_urls: list[str] = []
+        self.on_goto: Callable[[str], None] | None = None
+        self.on_click: Callable[[], None] | None = None
+        self.listeners: dict[str, list[Callable[..., None]]] = {}
+        self.mutation_count: int = 0
+        self.last_mutation_at_ms: float = 0.0
+        self.observer_installed: bool = False
+        self.globals: dict[str, str] = {}
+
+    def on(self, event: str, fn: Callable[..., None]) -> None:
+        self.listeners.setdefault(event, []).append(fn)
+
+    def remove_listener(self, event: str, fn: Callable[..., None]) -> None:
+        if event in self.listeners:
+            self.listeners[event] = [f for f in self.listeners[event] if f != fn]
+
+    async def goto(self, url: str, *, wait_until: str = "load") -> None:
+        del wait_until
+        self.goto_urls.append(url)
+        self.url = url
+        if self.on_goto is not None:
+            self.on_goto(url)
+
+    async def title(self) -> str:
+        self.title_calls += 1
+        return self.titles[self.url]
+
+    def trigger_mutation(self) -> None:
+        self.mutation_count += 1
+        self.last_mutation_at_ms = self.clock.now_s * 1000.0
+
+    async def wait_for_timeout(self, ms: float) -> None:
+        self.clock.advance(ms)
+
+    def locator(self, selector: str) -> _PostSettleLocator:
+        return _PostSettleLocator(self, selector)
+
+    async def evaluate(self, js: str, arg: object = None) -> object:
+        if isinstance(arg, list):
+            pair = cast("list[str]", arg)
+            key, fresh = pair[0], pair[1]
+            if key not in self.globals:
+                self.globals[key] = fresh
+            return self.globals[key]
+        if isinstance(arg, str):
+            if "new MutationObserver" in js:
+                self.observer_installed = True
+                self.mutation_count = 0
+                self.last_mutation_at_ms = 0.0
+                return None
+            if "delete globalThis" in js:
+                self.observer_installed = False
+                return None
+            if not self.observer_installed:
+                return None
+            idle_ms = (
+                max(0.0, self.clock.now_s * 1000.0 - self.last_mutation_at_ms)
+                if self.last_mutation_at_ms > 0
+                else -1.0
+            )
+            return {"count": self.mutation_count, "idleMs": idle_ms}
+        return None
+
+
+def _make_observed_session(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _CommandClock,
+    page: _PostSettlePage,
+) -> Session:
+    runtime = BrowserRuntime(browser_id="obs")
+
+    async def _open_tab(
+        config: BrowserLaunchConfig | None = None,
+        *,
+        session_name: str | None = None,
+    ) -> Page:
+        del config, session_name
+        runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
+        runtime._context = cast(BrowserContext, object())
+        return cast(Page, cast(object, page))
+
+    monkeypatch.setattr(runtime, "open_initial_or_new_tab", _open_tab)
+    return Session(
+        name="obs",
+        browser=runtime,
+        settle_config=SettleConfig(
+            detection_ms=100, quiet_ms=200, max_wait_ms=2000, poll_ms=50
+        ),
+        clock=clock.monotonic,
+    )
+
+
+class TestPostSettleMetadataUpdates:
+    async def test_open_back_forward_read_post_settle_url_title_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _CommandClock()
+        page = _PostSettlePage(clock)
+        page.titles = {
+            "https://start.test": "Start",
+            "https://redirected.test": "Redirected",
+            "https://second.test": "Second",
+        }
+        page.aria_snapshots = {
+            "https://start.test": '- link "Go" [ref=e1]',
+            "https://redirected.test": '- link "Go" [ref=e1]',
+            "https://second.test": '- button "Back" [ref=e1]',
+        }
+
+        def _redirect_during_settle(url: str) -> None:
+            if url == "https://start.test":
+
+                def _finish_redirect() -> None:
+                    page.globals.clear()
+                    page.url = "https://redirected.test"
+                    page.trigger_mutation()
+
+                clock.schedule(50, _finish_redirect)
+
+        page.on_goto = _redirect_during_settle
+        session = _make_observed_session(monkeypatch, clock, page)
+        try:
+            open_resp = await execute(
+                session,
+                {"id": "r1", "action": "open", "params": {"url": "https://start.test"}},
+            )
+            assert isinstance(open_resp, OkResponse)
+            assert open_resp.data is not None
+            assert open_resp.data.url == "https://redirected.test"
+            assert open_resp.data.title == "Redirected"
+            assert page.title_calls == 1
+            assert session._history == ["https://redirected.test"]
+
+            second_resp = await execute(
+                session,
+                {
+                    "id": "r2",
+                    "action": "open",
+                    "params": {"url": "https://second.test"},
+                },
+            )
+            assert isinstance(second_resp, OkResponse)
+            assert page.title_calls == 2
+            assert session._history == [
+                "https://redirected.test",
+                "https://second.test",
+            ]
+
+            back_resp = await execute(
+                session, {"id": "r3", "action": "back", "params": {}}
+            )
+            assert isinstance(back_resp, OkResponse)
+            assert back_resp.data is not None
+            assert back_resp.data.url == "https://redirected.test"
+            assert back_resp.data.title == "Redirected"
+            assert page.title_calls == 3
+            assert session._history == [
+                "https://redirected.test",
+                "https://second.test",
+            ]
+
+            fwd_resp = await execute(
+                session, {"id": "r4", "action": "forward", "params": {}}
+            )
+            assert isinstance(fwd_resp, OkResponse)
+            assert fwd_resp.data is not None
+            assert fwd_resp.data.url == "https://second.test"
+            assert fwd_resp.data.title == "Second"
+            assert page.title_calls == 4
+        finally:
+            session.clear_local_state()
+
+    async def test_click_records_immediate_delayed_and_redirected_history_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _CommandClock()
+        page = _PostSettlePage(clock)
+        page.titles = {
+            "https://app.test/#/home": "Home",
+            "https://app.test/#/immediate": "Immediate",
+            "https://app.test/#/spa": "SPA",
+            "https://app.test/#/final": "Final",
+        }
+        page.aria_snapshots = {
+            "https://app.test/#/home": '- link "Next" [ref=e1]',
+            "https://app.test/#/immediate": '- link "SPA" [ref=e1]',
+            "https://app.test/#/spa": '- link "Redirect" [ref=e1]',
+            "https://app.test/#/final": '- button "Stay" [ref=e1]',
+        }
+        session = _make_observed_session(monkeypatch, clock, page)
+        try:
+            _ = await execute(
+                session,
+                {
+                    "id": "r0",
+                    "action": "open",
+                    "params": {"url": "https://app.test/#/home"},
+                },
+            )
+
+            # 1. Immediate navigation during click -> pushed once.
+            def _immediate_nav() -> None:
+                page.url = "https://app.test/#/immediate"
+
+            page.on_click = _immediate_nav
+            _ = await execute(
+                session, {"id": "r1", "action": "click", "params": {"ref": "@e1"}}
+            )
+            assert session._history == [
+                "https://app.test/#/home",
+                "https://app.test/#/immediate",
+            ]
+
+            # 2. Delayed SPA navigation during settle -> pushed once.
+            def _delayed_spa() -> None:
+                def _route() -> None:
+                    page.url = "https://app.test/#/spa"
+                    page.trigger_mutation()
+
+                clock.schedule(50, _route)
+
+            page.on_click = _delayed_spa
+            _ = await execute(
+                session, {"id": "r2", "action": "click", "params": {"ref": "@e1"}}
+            )
+            assert session._history == [
+                "https://app.test/#/home",
+                "https://app.test/#/immediate",
+                "https://app.test/#/spa",
+            ]
+
+            # 3. Click changes URL then redirects during settle -> only final URL.
+            def _click_and_redirect() -> None:
+                page.url = "https://app.test/#/bounce"
+
+                def _finish() -> None:
+                    page.url = "https://app.test/#/final"
+                    page.trigger_mutation()
+
+                clock.schedule(50, _finish)
+
+            page.on_click = _click_and_redirect
+            _ = await execute(
+                session, {"id": "r3", "action": "click", "params": {"ref": "@e1"}}
+            )
+            assert session._history == [
+                "https://app.test/#/home",
+                "https://app.test/#/immediate",
+                "https://app.test/#/spa",
+                "https://app.test/#/final",
+            ]
+
+            # 4. No-op click leaves history untouched and returns unchanged snapshot.
+            page.on_click = None
+            noop_resp = await execute(
+                session, {"id": "r4", "action": "click", "params": {"ref": "@e1"}}
+            )
+            assert isinstance(noop_resp, OkResponse)
+            assert noop_resp.data is not None
+            assert noop_resp.data.snapshot_unchanged is True
+            assert session._history == [
+                "https://app.test/#/home",
+                "https://app.test/#/immediate",
+                "https://app.test/#/spa",
+                "https://app.test/#/final",
+            ]
+        finally:
+            session.clear_local_state()
+
+    async def test_failed_observed_command_does_not_settle_or_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _CommandClock()
+        page = _PostSettlePage(clock)
+        page.titles = {"https://start.test": "Start"}
+        page.aria_snapshots = {"https://start.test": '- button "Go" [ref=e1]'}
+        session = _make_observed_session(monkeypatch, clock, page)
+        try:
+            _ = await execute(
+                session,
+                {"id": "r1", "action": "open", "params": {"url": "https://start.test"}},
+            )
+            now_before = clock.now_s
+
+            back_err = await execute(
+                session, {"id": "r2", "action": "back", "params": {}}
+            )
+            assert isinstance(back_err, ErrorResponse)
+            assert "no previous" in back_err.error.lower()
+            assert clock.now_s == now_before
+            for event in (
+                "request",
+                "requestfinished",
+                "requestfailed",
+                "framenavigated",
+            ):
+                assert page.listeners.get(event, []) == []
+            assert page.observer_installed is False
+        finally:
+            session.clear_local_state()
+
+
 class TestBrowserIntegration:
     """Integration tests that launch a real Camoufox browser.
 
@@ -566,15 +938,16 @@ class TestBrowserIntegration:
             },
         )
         # Take snapshot to build refs
-        _ = await execute(
+        snap = await execute(
             self.manager,
             {"id": "r2", "action": "snapshot", "params": {"interactive": True}},
         )
-        # Find a link ref and click it
-        entry = next(e for e in self.manager.refs._entries.values() if e.role == "link")
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "link")
         resp = await execute(
             self.manager,
-            {"id": "r3", "action": "click", "params": {"ref": f"@{entry.ref}"}},
+            {"id": "r3", "action": "click", "params": {"ref": ref}},
         )
         assert resp.success is True
 
@@ -906,19 +1279,18 @@ class TestFixtureIntegration:
 
     @pytest.mark.integration
     async def test_fill(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        # Find the textbox ref
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "textbox"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "textbox")
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "fill",
-                "params": {"ref": f"@{entry.ref}", "text": "Alice"},
+                "params": {"ref": ref, "text": "Alice"},
             },
         )
         assert resp.success is True
@@ -937,36 +1309,36 @@ class TestFixtureIntegration:
 
     @pytest.mark.integration
     async def test_type(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "textbox"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "textbox")
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "type",
-                "params": {"ref": f"@{entry.ref}", "text": "Bob"},
+                "params": {"ref": ref, "text": "Bob"},
             },
         )
         assert resp.success is True
 
     @pytest.mark.integration
     async def test_select(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "combobox"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "combobox")
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "select",
-                "params": {"ref": f"@{entry.ref}", "value": "Blue"},
+                "params": {"ref": ref, "value": "Blue"},
             },
         )
         assert resp.success is True
@@ -984,13 +1356,12 @@ class TestFixtureIntegration:
 
     @pytest.mark.integration
     async def test_check_toggle(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "checkbox"
-        )
-        ref = f"@{entry.ref}"
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "checkbox")
         # Check
         resp = await execute(
             self.manager, {"id": "r2", "action": "check", "params": {"ref": ref}}
@@ -1026,18 +1397,18 @@ class TestFixtureIntegration:
 
     @pytest.mark.integration
     async def test_hover(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "button"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "button")
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "hover",
-                "params": {"ref": f"@{entry.ref}"},
+                "params": {"ref": ref},
             },
         )
         assert resp.success is True
@@ -1045,18 +1416,18 @@ class TestFixtureIntegration:
     @pytest.mark.integration
     async def test_click_button(self):
         """Click a non-link button and verify side effect."""
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "button"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "button")
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "click",
-                "params": {"ref": f"@{entry.ref}"},
+                "params": {"ref": ref},
             },
         )
         assert resp.success is True
@@ -1076,16 +1447,16 @@ class TestFixtureIntegration:
 
     @pytest.mark.integration
     async def test_press(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "textbox"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "textbox")
         # Focus the textbox first
         _ = await execute(
             self.manager,
-            {"id": "r2", "action": "click", "params": {"ref": f"@{entry.ref}"}},
+            {"id": "r2", "action": "click", "params": {"ref": ref}},
         )
         resp = await execute(
             self.manager, {"id": "r3", "action": "press", "params": {"key": "Tab"}}
@@ -1094,18 +1465,18 @@ class TestFixtureIntegration:
 
     @pytest.mark.integration
     async def test_text_by_ref(self):
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "heading"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "heading")
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "text",
-                "params": {"target": f"@{entry.ref}"},
+                "params": {"target": ref},
             },
         )
         assert isinstance(resp, OkResponse)
@@ -1210,14 +1581,10 @@ class TestFixtureIntegration:
         assert open_resp.data.snapshot is not None
         assert "Accept All" in open_resp.data.snapshot
 
-        btn = next(
-            e
-            for e in self.manager.refs._entries.values()
-            if e.role == "button" and e.name == "Accept All"
-        )
+        btn_ref = _find_ref(open_resp.data.snapshot, "button", name="Accept All")
         click_resp = await execute(
             self.manager,
-            {"id": "r2", "action": "click", "params": {"ref": f"@{btn.ref}"}},
+            {"id": "r2", "action": "click", "params": {"ref": btn_ref}},
         )
         assert isinstance(click_resp, OkResponse)
         assert click_resp.data is not None
@@ -1257,7 +1624,7 @@ class TestFixtureIntegration:
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            _ = await execute(
+            open_resp = await execute(
                 self.manager,
                 {
                     "id": "r1",
@@ -1268,12 +1635,12 @@ class TestFixtureIntegration:
                     },
                 },
             )
-            link = next(
-                e for e in self.manager.refs._entries.values() if e.role == "link"
-            )
+            assert isinstance(open_resp, OkResponse) and open_resp.data is not None
+            assert open_resp.data.snapshot is not None
+            link_ref = _find_ref(open_resp.data.snapshot, "link")
             click_resp = await execute(
                 self.manager,
-                {"id": "r2", "action": "click", "params": {"ref": f"@{link.ref}"}},
+                {"id": "r2", "action": "click", "params": {"ref": link_ref}},
             )
             assert isinstance(click_resp, OkResponse)
             assert click_resp.data is not None
@@ -1287,16 +1654,18 @@ class TestFixtureIntegration:
     @pytest.mark.integration
     async def test_noop_click_returns_unchanged_with_path(self):
         html = "data:text/html,<button type='button'>Noop</button>"
-        _ = await execute(
+        open_resp = await execute(
             self.manager,
             {"id": "r1", "action": "open", "params": {"url": html, "headless": True}},
         )
-        btn = next(e for e in self.manager.refs._entries.values() if e.role == "button")
+        assert isinstance(open_resp, OkResponse) and open_resp.data is not None
+        assert open_resp.data.snapshot is not None
+        btn_ref = _find_ref(open_resp.data.snapshot, "button")
         # First click moves focus ([active]) onto the button;
         # second click is a true no-op.
         first_click = await execute(
             self.manager,
-            {"id": "r2", "action": "click", "params": {"ref": f"@{btn.ref}"}},
+            {"id": "r2", "action": "click", "params": {"ref": btn_ref}},
         )
         assert isinstance(first_click, OkResponse)
         assert first_click.data is not None
@@ -1305,7 +1674,7 @@ class TestFixtureIntegration:
 
         second_click = await execute(
             self.manager,
-            {"id": "r3", "action": "click", "params": {"ref": f"@{btn.ref}"}},
+            {"id": "r3", "action": "click", "params": {"ref": btn_ref}},
         )
         assert isinstance(second_click, OkResponse)
         assert second_click.data is not None
@@ -1319,19 +1688,19 @@ class TestFixtureIntegration:
     async def test_type_returns_diff_quickly(self):
         import time
 
-        _ = await execute(
+        snap = await execute(
             self.manager, {"id": "r1", "action": "snapshot", "params": {}}
         )
-        entry = next(
-            e for e in self.manager.refs._entries.values() if e.role == "textbox"
-        )
+        assert isinstance(snap, OkResponse) and snap.data is not None
+        assert snap.data.snapshot is not None
+        ref = _find_ref(snap.data.snapshot, "textbox")
         t0 = time.monotonic()
         resp = await execute(
             self.manager,
             {
                 "id": "r2",
                 "action": "type",
-                "params": {"ref": f"@{entry.ref}", "text": "Bob", "humanize": False},
+                "params": {"ref": ref, "text": "Bob", "humanize": False},
             },
         )
         elapsed = time.monotonic() - t0
