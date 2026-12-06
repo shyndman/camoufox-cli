@@ -17,7 +17,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from enum import Enum
 
-from .browser import BrowserRuntime
+from .browser import DEFAULT_BROWSER_LAUNCHER, BrowserLauncher, BrowserRuntime
 from .commands import execute_command
 from .models import (
     CloseCommand,
@@ -33,6 +33,7 @@ from .models import (
     SessionInfo,
     SessionsCommand,
 )
+from .observation import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .protocol import error_response, ok_response
 from .session import Session
 
@@ -163,9 +164,17 @@ class SessionRegistry:
         *,
         default_timeout_s: float,
         on_shutdown: Callable[[str], None],
+        browser_launcher: BrowserLauncher | None = None,
+        settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
     ) -> None:
         self.default_timeout_s: float = default_timeout_s
         self._on_shutdown: Callable[[str], None] = on_shutdown
+        self._browser_launcher: BrowserLauncher = (
+            browser_launcher
+            if browser_launcher is not None
+            else DEFAULT_BROWSER_LAUNCHER
+        )
+        self._settle_config: SettleConfig = settle_config
         self._sessions: dict[str, HostedSession] = {}
         self._shared_browsers: dict[str, SharedBrowser] = {}
         self._phase: DaemonPhase = DaemonPhase.AWAITING_FIRST_BROWSER
@@ -300,12 +309,20 @@ class SessionRegistry:
             return hosted
 
         if cmd.share is None:
-            browser = BrowserRuntime(browser_id=cmd.session, shared=False)
+            browser = BrowserRuntime(
+                browser_id=cmd.session,
+                shared=False,
+                browser_launcher=self._browser_launcher,
+            )
             entry: SharedBrowser | None = None
         else:
             entry = self._shared_browsers.get(cmd.share)
             if entry is None:
-                browser = BrowserRuntime(browser_id=cmd.share, shared=True)
+                browser = BrowserRuntime(
+                    browser_id=cmd.share,
+                    shared=True,
+                    browser_launcher=self._browser_launcher,
+                )
                 entry = SharedBrowser(name=cmd.share, browser=browser)
                 self._shared_browsers[cmd.share] = entry
                 logger.info("Created Shared Browser entry browser=%s", cmd.share)
@@ -316,6 +333,7 @@ class SessionRegistry:
             name=cmd.session,
             browser=browser,
             share=cmd.share,
+            settle_config=self._settle_config,
             on_last_tab_closed=self._on_session_last_tab_closed,
         )
 
