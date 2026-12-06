@@ -1,6 +1,7 @@
 #:schema https://www.schemastore.org/prek.json
 
-default_install_hook_types = ["pre-commit", "commit-msg"]
+default_install_hook_types = ["pre-commit", "commit-msg", "pre-push"]
+default_stages = ["pre-commit"]
 
 [[repos]]
 repo = "https://github.com/astral-sh/ruff-pre-commit"
@@ -25,6 +26,15 @@ entry = "uv run basedpyright"
 language = "system"
 always_run = true
 pass_filenames = false
+
+[[repos.hooks]]
+id = "pytest-unit"
+name = "pytest (unit)"
+entry = "uv run pytest tests/ -m 'not integration'"
+language = "system"
+always_run = true
+pass_filenames = false
+stages = ["pre-push"]
 
 [[repos]]
 repo = "https://github.com/compilerla/conventional-pre-commit"

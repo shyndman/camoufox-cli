@@ -7,7 +7,6 @@ dist/
 build/
 .venv/
 .mypy_cache/
-uv.lock
 
 # IDE
 .idea/
