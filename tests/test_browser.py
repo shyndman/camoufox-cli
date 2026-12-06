@@ -10,15 +10,11 @@ from typing import NamedTuple, cast, override
 import pytest
 from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import BrowserContext, Page
+from pydantic import ValidationError
 
 import camoufox_cli.browser as browser_mod
-from camoufox_cli.browser import (
-    PROFILE_LOCK_FILES,
-    BrowserRuntime,
-    LaunchConfigConflictError,
-)
-from camoufox_cli.session import _MAX_HISTORY, Session
-from camoufox_cli.types import (
+from camoufox_cli.browser import PROFILE_LOCK_FILES, BrowserRuntime
+from camoufox_cli.launch_config import (
     FLAG_CLONE_FROM,
     FLAG_HEADED,
     FLAG_LOCALE,
@@ -27,8 +23,10 @@ from camoufox_cli.types import (
     FLAG_PROXY,
     BrowserLaunchConfig,
     BrowserLaunchOptions,
-    ProxySettings,
+    LaunchConfigConflictError,
 )
+from camoufox_cli.session import _MAX_HISTORY, Session
+from camoufox_cli.types import ProxySettings
 
 
 class FakePage:
@@ -765,12 +763,6 @@ class TestLaunchFlagValidation:
                 ),
                 [],
             ),
-            # Matching --clone-from succeeds.
-            (
-                BrowserLaunchConfig(clone_from="/tmp/seed"),
-                BrowserLaunchOptions(clone_from="/tmp/seed"),
-                [],
-            ),
             # Individual flag conflicts (both directions for booleans).
             (
                 BrowserLaunchConfig(headless=True),
@@ -827,11 +819,6 @@ class TestLaunchFlagValidation:
                 BrowserLaunchOptions(clone_from="/tmp/seed"),
                 [FLAG_CLONE_FROM],
             ),
-            (
-                BrowserLaunchConfig(clone_from="/tmp/seed1"),
-                BrowserLaunchOptions(clone_from="/tmp/seed2"),
-                [FLAG_CLONE_FROM],
-            ),
             # Multiple simultaneous conflicts reported together in canonical order.
             (
                 BrowserLaunchConfig(
@@ -867,6 +854,28 @@ class TestLaunchFlagValidation:
         expected_conflicts: list[str],
     ) -> None:
         assert incoming.conflicts_with(active) == expected_conflicts
+
+    def test_launch_config_validators_and_clone_from_conflicts(
+        self, tmp_path: Path
+    ) -> None:
+        seed1 = tmp_path / "seed1"
+        seed2 = tmp_path / "seed2"
+        seed1.mkdir()
+        seed2.mkdir()
+
+        cfg = BrowserLaunchConfig(clone_from=str(seed1))
+        assert BrowserLaunchOptions(clone_from=str(seed1)).conflicts_with(cfg) == []
+        assert BrowserLaunchOptions(clone_from=str(seed2)).conflicts_with(cfg) == [
+            FLAG_CLONE_FROM
+        ]
+
+        with pytest.raises(ValidationError, match="not found"):
+            _ = BrowserLaunchConfig(clone_from=str(tmp_path / "missing"))
+
+        with pytest.raises(ValidationError, match="conflicts"):
+            _ = BrowserLaunchConfig(
+                persistent=str(tmp_path / "prof"), clone_from=str(seed1)
+            )
 
     async def test_running_browser_allows_omitted_and_matching_and_rejects_conflict(
         self,

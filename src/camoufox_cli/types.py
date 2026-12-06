@@ -12,21 +12,16 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ClassVar, NamedTuple, Self, TypedDict
+from typing import ClassVar, Self, TypedDict
 
 from pydantic import BaseModel, ConfigDict, model_validator
+
+from .launch_config import FLAG_CLONE_FROM, FLAG_PERSISTENT
 
 DEFAULT_SESSION: str = "default"
 DEFAULT_IDLE_TIMEOUT: int = 1800
 DEFAULT_RUNTIME_DIR: str = "/tmp"
 DAEMON_BASENAME: str = "camoufox-cli"
-
-FLAG_HEADED: str = "--headed"
-FLAG_PERSISTENT: str = "--persistent/--user-data-dir"
-FLAG_PROXY: str = "--proxy"
-FLAG_NO_GEOIP: str = "--no-geoip"
-FLAG_LOCALE: str = "--locale"
-FLAG_CLONE_FROM: str = "--clone-from"
 
 
 @dataclass(frozen=True)
@@ -50,88 +45,6 @@ def resolve_runtime_paths(runtime_dir: str = DEFAULT_RUNTIME_DIR) -> RuntimePath
         lock_path=f"{base}.lock",
         log_path=f"{base}.log",
     )
-
-
-@dataclass(frozen=True)
-class BrowserLaunchConfig:
-    """Resolved launch options for a single Browser."""
-
-    headless: bool = True
-    persistent: str | None = None
-    proxy: str | None = None
-    geoip: bool = True
-    locale: str | None = None
-    clone_from: str | None = None
-
-
-class _LaunchOptionCheck(NamedTuple):
-    """Comparable launch field pair and its CLI flag name."""
-
-    requested: bool | str | None
-    current: bool | str | None
-    flag: str
-
-
-@dataclass(frozen=True)
-class BrowserLaunchOptions:
-    """Explicitly specified Browser launch options from an ``open`` command.
-
-    ``None`` denotes an omitted flag (inherit default when launching a new
-    Browser, or skip conflict checking against an already-running Browser).
-    """
-
-    headless: bool | None = None
-    persistent: str | None = None
-    proxy: str | None = None
-    geoip: bool | None = None
-    locale: str | None = None
-    clone_from: str | None = None
-
-    @property
-    def has_explicit_values(self) -> bool:
-        """Return True if at least one Browser launch option was specified."""
-        return any(
-            value is not None
-            for value in (
-                self.headless,
-                self.persistent,
-                self.proxy,
-                self.geoip,
-                self.locale,
-                self.clone_from,
-            )
-        )
-
-    def resolve(self, defaults: BrowserLaunchConfig) -> BrowserLaunchConfig:
-        """Fill omitted options from ``defaults`` to produce a concrete config."""
-        return BrowserLaunchConfig(
-            headless=self.headless if self.headless is not None else defaults.headless,
-            persistent=(
-                self.persistent if self.persistent is not None else defaults.persistent
-            ),
-            proxy=self.proxy if self.proxy is not None else defaults.proxy,
-            geoip=self.geoip if self.geoip is not None else defaults.geoip,
-            locale=self.locale if self.locale is not None else defaults.locale,
-            clone_from=(
-                self.clone_from if self.clone_from is not None else defaults.clone_from
-            ),
-        )
-
-    def conflicts_with(self, active: BrowserLaunchConfig) -> list[str]:
-        """Return CLI flag names for explicit options that disagree with ``active``."""
-        checks: tuple[_LaunchOptionCheck, ...] = (
-            _LaunchOptionCheck(self.headless, active.headless, FLAG_HEADED),
-            _LaunchOptionCheck(self.persistent, active.persistent, FLAG_PERSISTENT),
-            _LaunchOptionCheck(self.proxy, active.proxy, FLAG_PROXY),
-            _LaunchOptionCheck(self.geoip, active.geoip, FLAG_NO_GEOIP),
-            _LaunchOptionCheck(self.locale, active.locale, FLAG_LOCALE),
-            _LaunchOptionCheck(self.clone_from, active.clone_from, FLAG_CLONE_FROM),
-        )
-        return [
-            check.flag
-            for check in checks
-            if check.requested is not None and check.requested != check.current
-        ]
 
 
 class Tab(TypedDict):
@@ -187,7 +100,7 @@ class Flags(BaseModel):
             )
 
         if self.clone_from is not None and self.persistent is not None:
-            raise ValueError("--clone-from conflicts with --persistent/--user-data-dir")
+            raise ValueError(f"{FLAG_CLONE_FROM} conflicts with {FLAG_PERSISTENT}")
 
         return self
 
@@ -256,7 +169,7 @@ def _resolve_profile_options(
     """Resolve ``(persistent, clone_from)`` paths and reject conflicting flags."""
     if clone_from is not None:
         if persistent or user_data_dir is not None:
-            raise ValueError("--clone-from conflicts with --persistent/--user-data-dir")
+            raise ValueError(f"{FLAG_CLONE_FROM} conflicts with {FLAG_PERSISTENT}")
 
         clone_src = resolve_profile_path(clone_from)
         if not os.path.isdir(clone_src):

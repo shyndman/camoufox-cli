@@ -14,7 +14,7 @@ from playwright._impl._api_structures import SetCookieParam
 from playwright.async_api import Locator, Page
 from pydantic import JsonValue, ValidationError
 
-from .browser import LaunchConfigConflictError
+from .launch_config import LaunchConfigConflictError
 from .models import (
     BackCommand,
     CheckCommand,
