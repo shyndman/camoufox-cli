@@ -269,11 +269,11 @@ def open_(
             id="r1",
             params=OpenParams(
                 url=url,
-                headless=not f.headed,
+                headless=False if f.headed else None,
                 timeout=f.timeout,
                 persistent=f.persistent,
                 proxy=f.proxy,
-                geoip=f.geoip,
+                geoip=False if not f.geoip else None,
                 locale=f.locale,
                 clone_from=f.clone_from,
             ),

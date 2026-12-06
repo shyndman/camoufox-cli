@@ -66,7 +66,7 @@ def send_command(sock_path: str, command: Command) -> Response:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(sock_path)
-        s.sendall(command_adapter.dump_json(command) + b"\n")
+        s.sendall(command_adapter.dump_json(command, exclude_none=True) + b"\n")
         s.shutdown(socket.SHUT_WR)
         # Past this point the command is on the wire; any failure reading the
         # reply is a ResponseError, never a retryable connect-phase error.

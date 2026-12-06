@@ -7,7 +7,6 @@ import logging
 import os
 import shutil
 import tempfile
-from dataclasses import replace
 from typing import NamedTuple
 
 from camoufox.async_api import AsyncCamoufox
@@ -15,7 +14,12 @@ from playwright.async_api import Browser, BrowserContext, Page
 
 from .identity import load_or_create, to_launch_kwargs
 from .proxy import parse_proxy_settings
-from .types import DEFAULT_SESSION, BrowserLaunchConfig, ProxySettings
+from .types import (
+    DEFAULT_SESSION,
+    BrowserLaunchConfig,
+    BrowserLaunchOptions,
+    ProxySettings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,28 @@ def _clone_profile_dir(source_dir: str, target_dir: str) -> None:
         ignore=shutil.ignore_patterns(*PROFILE_LOCK_FILES),
         dirs_exist_ok=True,
     )
+
+
+class LaunchConfigConflictError(ValueError):
+    """Raised when an ``open`` command passes conflicting Browser launch flags."""
+
+    def __init__(
+        self,
+        *,
+        browser_id: str,
+        shared: bool,
+        conflicts: tuple[str, ...],
+    ) -> None:
+        self.browser_id: str = browser_id
+        self.shared: bool = shared
+        self.conflicts: tuple[str, ...] = conflicts
+
+        kind = "Shared Browser" if shared else "Browser"
+        verb = "conflict" if len(conflicts) > 1 else "conflicts"
+        super().__init__(
+            f"Launch flag conflict on running {kind} '{browser_id}': "
+            + f"{', '.join(conflicts)} {verb} with its active launch configuration."
+        )
 
 
 def _validate_launch_config(config: BrowserLaunchConfig) -> None:
@@ -110,18 +136,61 @@ class BrowserRuntime:
         self._ephemeral_dir: str | None = None
         self._launch_lock: asyncio.Lock = asyncio.Lock()
 
+    def check_launch_options(
+        self,
+        options: BrowserLaunchOptions,
+        *,
+        session_name: str | None = None,
+    ) -> None:
+        """Fail loudly if explicit ``options`` conflict with active Browser config."""
+        active = self._launch_config
+        if active is None:
+            return
+
+        conflicts = options.conflicts_with(active)
+        target_session = session_name or self.browser_id
+
+        if conflicts:
+            logger.warning(
+                "Rejected conflicting launch flags (%s) "
+                + "for session=%s browser=%s shared=%s",
+                ", ".join(conflicts),
+                target_session,
+                self.browser_id,
+                self.shared,
+            )
+            raise LaunchConfigConflictError(
+                browser_id=self.browser_id,
+                shared=self.shared,
+                conflicts=tuple(conflicts),
+            )
+
+        if options.has_explicit_values:
+            logger.debug(
+                "Validated matching launch flags for session=%s browser=%s shared=%s",
+                target_session,
+                self.browser_id,
+                self.shared,
+            )
+
     async def open_initial_or_new_tab(
-        self, config: BrowserLaunchConfig | None = None, *, headless: bool = True
+        self,
+        launch_options: BrowserLaunchOptions | None = None,
+        *,
+        session_name: str | None = None,
     ) -> Page:
         """Launch the Browser if stopped and return the initial Tab, else open a Tab."""
         async with self._launch_lock:
             if self._camoufox is None:
                 effective = (
-                    config
-                    if config is not None
-                    else replace(self._default_config, headless=headless)
+                    launch_options.resolve(self._default_config)
+                    if launch_options is not None
+                    else self._default_config
                 )
                 return await self._launch_unlocked(effective)
+
+            if launch_options is not None:
+                self.check_launch_options(launch_options, session_name=session_name)
 
             page = await self.get_context().new_page()
             logger.info(
@@ -163,11 +232,16 @@ class BrowserRuntime:
             self._context = initial.context
             self._launch_config = config
             logger.info(
-                "Browser launched browser=%s shared=%s (headless=%s, persistent=%s)",
+                "Browser launched browser=%s shared=%s (headless=%s, persistent=%s, "
+                + "proxy=%s, geoip=%s, locale=%s, cloned=%s)",
                 self.browser_id,
                 self.shared,
                 config.headless,
                 bool(profile_dir),
+                bool(config.proxy),
+                config.geoip,
+                config.locale,
+                config.clone_from is not None,
             )
             return initial.page
         except Exception:

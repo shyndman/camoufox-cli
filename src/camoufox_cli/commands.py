@@ -14,6 +14,7 @@ from playwright._impl._api_structures import SetCookieParam
 from playwright.async_api import Locator, Page
 from pydantic import JsonValue, ValidationError
 
+from .browser import LaunchConfigConflictError
 from .models import (
     BackCommand,
     CheckCommand,
@@ -66,7 +67,6 @@ from .observer import PageObserver
 from .protocol import error_response, ok_response
 from .session import Session
 from .snapshots import PageSnapshotState, SnapshotOutcome
-from .types import BrowserLaunchConfig
 
 logger = logging.getLogger(__name__)
 
@@ -361,15 +361,11 @@ async def _cmd_open(session: Session, cmd_id: str, params: OpenParams) -> Respon
     if not url:
         return error_response(cmd_id, "Missing 'url' parameter")
 
-    config = BrowserLaunchConfig(
-        headless=params.headless,
-        persistent=params.persistent,
-        proxy=params.proxy,
-        geoip=params.geoip,
-        locale=params.locale,
-        clone_from=params.clone_from,
-    )
-    page = await session.ensure_tab(config=config)
+    try:
+        page = await session.ensure_tab(launch_options=params.launch_options())
+    except LaunchConfigConflictError as e:
+        return error_response(cmd_id, str(e))
+
     _ = await page.goto(url, wait_until="domcontentloaded")
 
     session.push_history(page.url)
