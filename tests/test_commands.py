@@ -230,7 +230,7 @@ class TestOpenFailure:
             nonlocal close_calls
             close_calls += 1
 
-        session._tabs = [cast(Page, cast(object, closed_page))]
+        _ = session._attach_tab(cast(Page, cast(object, closed_page)))
         session._active_tab = cast(Page, cast(object, closed_page))
         monkeypatch.setattr(session.browser, "open_initial_or_new_tab", _open_tab)
         monkeypatch.setattr(session, "close", _close)
@@ -354,7 +354,7 @@ class TestOpenFailure:
         runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
         runtime._context = cast(object, _Ctx([p]))  # pyright: ignore[reportAttributeAccessIssue]
         session = Session(name="w1", browser=runtime, share="pool")
-        session._tabs = [cast(Page, cast(object, p))]
+        _ = session._attach_tab(cast(Page, cast(object, p)))
         session._active_tab = cast(Page, cast(object, p))
 
         resp = await execute(session, {"id": "ct", "action": "close-tab", "params": {}})
