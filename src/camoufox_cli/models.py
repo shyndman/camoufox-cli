@@ -22,7 +22,7 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
-from .launch_config import BrowserLaunchOptions
+from .launch_config import BrowserLaunchConfig
 from .types import (
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_SESSION,
@@ -76,9 +76,9 @@ class OpenParams(_Params):
     locale: str | None = None
     clone_from: str | None = None
 
-    def launch_options(self) -> BrowserLaunchOptions:
-        """Convert wire launch fields into explicit ``BrowserLaunchOptions``."""
-        return BrowserLaunchOptions(
+    def launch_config(self) -> BrowserLaunchConfig:
+        """Convert wire launch fields into a ``BrowserLaunchConfig``."""
+        return BrowserLaunchConfig.from_optional(
             headless=self.headless,
             persistent=self.persistent,
             proxy=self.proxy,

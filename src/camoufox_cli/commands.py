@@ -362,7 +362,7 @@ async def _cmd_open(session: Session, cmd_id: str, params: OpenParams) -> Respon
         return error_response(cmd_id, "Missing 'url' parameter")
 
     try:
-        page = await session.ensure_tab(launch_options=params.launch_options())
+        page = await session.ensure_tab(config=params.launch_config())
     except LaunchConfigConflictError as e:
         return error_response(cmd_id, str(e))
 

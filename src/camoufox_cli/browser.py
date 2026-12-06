@@ -15,7 +15,6 @@ from playwright.async_api import Browser, BrowserContext, Page
 from .identity import load_or_create, to_launch_kwargs
 from .launch_config import (
     BrowserLaunchConfig,
-    BrowserLaunchOptions,
     LaunchConfigConflictError,
 )
 from .proxy import parse_proxy_settings
@@ -105,18 +104,18 @@ class BrowserRuntime:
         self._ephemeral_dir: str | None = None
         self._launch_lock: asyncio.Lock = asyncio.Lock()
 
-    def check_launch_options(
+    def check_launch_config(
         self,
-        options: BrowserLaunchOptions,
+        config: BrowserLaunchConfig,
         *,
         session_name: str | None = None,
     ) -> None:
-        """Fail loudly if explicit ``options`` conflict with active Browser config."""
+        """Fail loudly if explicit fields in ``config`` conflict with active Browser."""
         active = self._launch_config
         if active is None:
             return
 
-        conflicts = options.conflicts_with(active)
+        conflicts = config.conflicts_with(active)
         target_session = session_name or self.browser_id
 
         if conflicts:
@@ -134,7 +133,7 @@ class BrowserRuntime:
                 conflicts=tuple(conflicts),
             )
 
-        if options.has_explicit_values:
+        if config.has_explicit_values:
             logger.debug(
                 "Validated matching launch flags for session=%s browser=%s shared=%s",
                 target_session,
@@ -144,7 +143,7 @@ class BrowserRuntime:
 
     async def open_initial_or_new_tab(
         self,
-        launch_options: BrowserLaunchOptions | None = None,
+        config: BrowserLaunchConfig | None = None,
         *,
         session_name: str | None = None,
     ) -> Page:
@@ -152,14 +151,14 @@ class BrowserRuntime:
         async with self._launch_lock:
             if self._camoufox is None:
                 effective = (
-                    launch_options.resolve(self._default_config)
-                    if launch_options is not None
+                    config.resolve(self._default_config)
+                    if config is not None
                     else self._default_config
                 )
                 return await self._launch_unlocked(effective)
 
-            if launch_options is not None:
-                self.check_launch_options(launch_options, session_name=session_name)
+            if config is not None:
+                self.check_launch_config(config, session_name=session_name)
 
             page = await self.get_context().new_page()
             logger.info(

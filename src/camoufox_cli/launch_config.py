@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import ClassVar, NamedTuple, Self
+from typing import ClassVar, NamedTuple, Self, TypedDict
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
@@ -40,8 +40,33 @@ class LaunchConfigConflictError(ValueError):
         )
 
 
+class _LaunchConfigFields(TypedDict, total=False):
+    """Optional wire fields passed to ``BrowserLaunchConfig.model_validate``."""
+
+    headless: bool
+    persistent: str
+    proxy: str
+    geoip: bool
+    locale: str
+    clone_from: str
+
+
+class _LaunchOptionCheck(NamedTuple):
+    """Comparable launch field entry and its CLI flag name."""
+
+    field: str
+    requested: bool | str | None
+    current: bool | str | None
+    flag: str
+
+
 class BrowserLaunchConfig(BaseModel):
-    """Validated and resolved launch options for a single Browser."""
+    """Validated launch configuration for a Browser.
+
+    Tracks explicitly provided fields via Pydantic's ``model_fields_set`` so
+    omitted CLI options can be distinguished from explicit defaults when
+    merging against Browser defaults or checking conflicts on a running Browser.
+    """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
 
@@ -75,73 +100,73 @@ class BrowserLaunchConfig(BaseModel):
 
         return self
 
+    @classmethod
+    def from_optional(
+        cls,
+        *,
+        headless: bool | None = None,
+        persistent: str | None = None,
+        proxy: str | None = None,
+        geoip: bool | None = None,
+        locale: str | None = None,
+        clone_from: str | None = None,
+    ) -> BrowserLaunchConfig:
+        """Build a ``BrowserLaunchConfig`` preserving only non-None fields as set."""
+        fields: _LaunchConfigFields = {}
+        if headless is not None:
+            fields["headless"] = headless
+        if persistent is not None:
+            fields["persistent"] = persistent
+        if proxy is not None:
+            fields["proxy"] = proxy
+        if geoip is not None:
+            fields["geoip"] = geoip
+        if locale is not None:
+            fields["locale"] = locale
+        if clone_from is not None:
+            fields["clone_from"] = clone_from
 
-class _LaunchOptionCheck(NamedTuple):
-    """Comparable launch field pair and its CLI flag name."""
-
-    requested: bool | str | None
-    current: bool | str | None
-    flag: str
-
-
-class BrowserLaunchOptions(BaseModel):
-    """Explicitly specified Browser launch options from an ``open`` command.
-
-    ``None`` denotes an omitted flag (inherit default when launching a new
-    Browser, or skip conflict checking against an already-running Browser).
-    """
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-
-    headless: bool | None = None
-    persistent: str | None = None
-    proxy: str | None = None
-    geoip: bool | None = None
-    locale: str | None = None
-    clone_from: str | None = None
+        return cls.model_validate(fields)
 
     @property
     def has_explicit_values(self) -> bool:
-        """Return True if at least one Browser launch option was specified."""
-        return any(
-            value is not None
-            for value in (
-                self.headless,
-                self.persistent,
-                self.proxy,
-                self.geoip,
-                self.locale,
-                self.clone_from,
-            )
-        )
+        """Return True if at least one Browser launch option was explicitly set."""
+        return bool(self.model_fields_set)
 
     def resolve(self, defaults: BrowserLaunchConfig) -> BrowserLaunchConfig:
-        """Fill omitted options from ``defaults`` to produce a concrete config."""
+        """Fill omitted fields from ``defaults`` to produce a concrete config."""
+        fields_set = self.model_fields_set
         return BrowserLaunchConfig(
-            headless=self.headless if self.headless is not None else defaults.headless,
+            headless=self.headless if "headless" in fields_set else defaults.headless,
             persistent=(
-                self.persistent if self.persistent is not None else defaults.persistent
+                self.persistent if "persistent" in fields_set else defaults.persistent
             ),
-            proxy=self.proxy if self.proxy is not None else defaults.proxy,
-            geoip=self.geoip if self.geoip is not None else defaults.geoip,
-            locale=self.locale if self.locale is not None else defaults.locale,
+            proxy=self.proxy if "proxy" in fields_set else defaults.proxy,
+            geoip=self.geoip if "geoip" in fields_set else defaults.geoip,
+            locale=self.locale if "locale" in fields_set else defaults.locale,
             clone_from=(
-                self.clone_from if self.clone_from is not None else defaults.clone_from
+                self.clone_from if "clone_from" in fields_set else defaults.clone_from
             ),
         )
 
     def conflicts_with(self, active: BrowserLaunchConfig) -> list[str]:
-        """Return CLI flag names for explicit options that disagree with ``active``."""
+        """Return CLI flag names for explicit fields that disagree with ``active``."""
         checks: tuple[_LaunchOptionCheck, ...] = (
-            _LaunchOptionCheck(self.headless, active.headless, FLAG_HEADED),
-            _LaunchOptionCheck(self.persistent, active.persistent, FLAG_PERSISTENT),
-            _LaunchOptionCheck(self.proxy, active.proxy, FLAG_PROXY),
-            _LaunchOptionCheck(self.geoip, active.geoip, FLAG_NO_GEOIP),
-            _LaunchOptionCheck(self.locale, active.locale, FLAG_LOCALE),
-            _LaunchOptionCheck(self.clone_from, active.clone_from, FLAG_CLONE_FROM),
+            _LaunchOptionCheck("headless", self.headless, active.headless, FLAG_HEADED),
+            _LaunchOptionCheck(
+                "persistent", self.persistent, active.persistent, FLAG_PERSISTENT
+            ),
+            _LaunchOptionCheck("proxy", self.proxy, active.proxy, FLAG_PROXY),
+            _LaunchOptionCheck("geoip", self.geoip, active.geoip, FLAG_NO_GEOIP),
+            _LaunchOptionCheck("locale", self.locale, active.locale, FLAG_LOCALE),
+            _LaunchOptionCheck(
+                "clone_from", self.clone_from, active.clone_from, FLAG_CLONE_FROM
+            ),
         )
         return [
             check.flag
             for check in checks
-            if check.requested is not None and check.requested != check.current
+            if check.field in self.model_fields_set
+            and check.requested is not None
+            and check.requested != check.current
         ]

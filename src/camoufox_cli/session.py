@@ -8,7 +8,7 @@ from collections.abc import Callable
 from playwright.async_api import BrowserContext, Page
 
 from .browser import BrowserRuntime
-from .launch_config import BrowserLaunchOptions
+from .launch_config import BrowserLaunchConfig
 from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .refs import RefRegistry
 from .snapshots import SnapshotStore
@@ -216,18 +216,16 @@ class Session:
 
     async def ensure_tab(
         self,
-        launch_options: BrowserLaunchOptions | None = None,
+        config: BrowserLaunchConfig | None = None,
     ) -> Page:
         """Return the active Tab, or launch/attach to the Browser to acquire one."""
         if self._active_tab is not None:
-            if launch_options is not None:
-                self.browser.check_launch_options(
-                    launch_options, session_name=self.name
-                )
+            if config is not None:
+                self.browser.check_launch_config(config, session_name=self.name)
             return self._active_tab
 
         page = await self.browser.open_initial_or_new_tab(
-            launch_options=launch_options, session_name=self.name
+            config=config, session_name=self.name
         )
         _ = self._attach_tab(page)
         self._active_tab = page
