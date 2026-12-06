@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 
 from playwright.async_api import BrowserContext, Page
 
 from .browser import BrowserRuntime
 from .launch_config import BrowserLaunchConfig
-from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
-from .refs import RefRegistry
-from .snapshots import SnapshotStore
+from .observation import (
+    DEFAULT_SETTLE_CONFIG,
+    ActionObservation,
+    MonotonicClock,
+    RefEntry,
+    SettleConfig,
+    SnapshotOutcome,
+    TabObserver,
+)
 from .types import DEFAULT_SESSION, Tab
 
 logger = logging.getLogger(__name__)
@@ -34,6 +41,7 @@ class Session:
         browser: BrowserRuntime | None = None,
         share: str | None = None,
         settle_config: SettleConfig = DEFAULT_SETTLE_CONFIG,
+        clock: MonotonicClock = time.monotonic,
         on_last_tab_closed: Callable[[Session], None] | None = None,
     ) -> None:
         self.name: str = name
@@ -43,9 +51,11 @@ class Session:
             else BrowserRuntime(browser_id=name, shared=False)
         )
         self.share: str | None = share
-        self.refs: RefRegistry = RefRegistry()
-        self.snapshots: SnapshotStore = SnapshotStore(session=name)
-        self.settle_config: SettleConfig = settle_config
+        self._observer: TabObserver = TabObserver(
+            session=name,
+            settle_config=settle_config,
+            clock=clock,
+        )
         self._on_last_tab_closed: Callable[[Session], None] | None = on_last_tab_closed
 
         self._tabs: list[Page] = []
@@ -146,7 +156,7 @@ class Session:
         changed = tab is not self._active_tab
         self._active_tab = tab
         if changed:
-            self.refs.clear()
+            self._observer.clear_refs()
             self.reset_history(tab.url)
         return changed
 
@@ -250,6 +260,40 @@ class Session:
 
         return self._active_tab
 
+    def _active_tab_or_none(self) -> Page | None:
+        """Return the active Tab if open, else ``None``."""
+        return self._active_tab if self.has_tabs else None
+
+    async def observe_action[T](
+        self,
+        action: Callable[[], Awaitable[T]],
+        *,
+        should_observe: Callable[[T], bool] | None = None,
+    ) -> ActionObservation[T]:
+        """Run ``action``, settle the active Tab, and capture its snapshot."""
+        return await self._observer.observe_action(
+            self._active_tab_or_none,
+            action,
+            should_observe=should_observe,
+        )
+
+    async def capture_snapshot(
+        self,
+        *,
+        selector: str | None = None,
+        interactive: bool = False,
+    ) -> SnapshotOutcome:
+        """Capture an explicit full ARIA snapshot for the active Tab."""
+        return await self._observer.capture_snapshot(
+            self.get_page(),
+            selector=selector,
+            interactive=interactive,
+        )
+
+    def resolve_ref(self, ref_str: str) -> RefEntry | None:
+        """Resolve an ``@ref`` string against the latest captured snapshot."""
+        return self._observer.resolve_ref(ref_str)
+
     def get_context(self) -> BrowserContext:
         """Return the BrowserContext when this Session owns at least one Tab."""
         _ = self.get_page()
@@ -296,11 +340,11 @@ class Session:
             - Sets ``_active_tab`` to the target Tab and raises it in the
               Browser window via ``target.bring_to_front()``.
             - When switching to a *different* Tab than currently active, clears
-              ``self.refs`` (ARIA refs belong to the previous Tab's DOM) and
-              calls ``self.reset_history(target.url)`` so back/forward history
-              starts fresh at the newly active Tab. Re-selecting the already
-              active Tab still calls ``bring_to_front()`` while preserving refs
-              and history.
+              indexed refs via the Tab observer (ARIA refs belong to the previous
+              Tab's DOM) and calls ``self.reset_history(target.url)`` so
+              back/forward history starts fresh at the newly active Tab.
+              Re-selecting the already active Tab still calls
+              ``bring_to_front()`` while preserving refs and history.
         """
         pages = self._require_live_tabs()
         if index < 0 or index >= len(pages):
@@ -413,8 +457,7 @@ class Session:
         self._active_tab = None
         self._last_tab_sig = None
         self.reset_history()
-        self.refs.clear()
-        self.snapshots.cleanup()
+        self._observer.cleanup()
 
     def reset_history(self, current_url: str | None = None) -> None:
         """Reset navigation history, optionally seeding it with ``current_url``."""

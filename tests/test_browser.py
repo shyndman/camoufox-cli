@@ -28,6 +28,15 @@ from camoufox_cli.session import _MAX_HISTORY, Session
 from camoufox_cli.types import ProxySettings
 
 
+class _FakeAriaLocator:
+    def __init__(self, snapshot_text: str) -> None:
+        self._snapshot_text: str = snapshot_text
+
+    async def aria_snapshot(self, *, mode: str = "default") -> str:
+        assert mode == "ai"
+        return self._snapshot_text
+
+
 class FakePage:
     def __init__(
         self,
@@ -35,10 +44,12 @@ class FakePage:
         title: str = "Title",
         *,
         context: "FakeContext | None" = None,
+        snapshot: str = '- button "Go" [ref=e1]',
     ) -> None:
         self.url: str = url
         self._title: str = title
         self._context: FakeContext | None = context
+        self.snapshot: str = snapshot
         self.closed: bool = False
         self.brought_to_front: int = 0
         self._listeners: dict[str, list[Callable[[Page], object]]] = {}
@@ -63,6 +74,16 @@ class FakePage:
             self._context._pages.remove(self)
         for fn in list(self._listeners.get("close", [])):
             _ = fn(cast(Page, cast(object, self)))
+
+    def locator(self, selector: str) -> _FakeAriaLocator:
+        del selector
+        return _FakeAriaLocator(self.snapshot)
+
+    async def evaluate(self, js: str, arg: object = None) -> object:
+        del js
+        if isinstance(arg, list):
+            return "doc-fake"
+        return None
 
     async def title(self) -> str:
         return self._title
@@ -109,18 +130,22 @@ class TestCloseCurrentTab:
     ) -> None:
         a, b, c = FakePage("https://a"), FakePage("https://b"), FakePage("https://c")
         session = _session_with_pages([a, b, c], [a, b, c], c)
-        _ = session.refs.load_from_ai_snapshot('- button "Go" [ref=e1]')
-        session.push_history("https://c")
-        session.push_history("https://c2")
+        try:
+            _ = await session.capture_snapshot()
+            assert session.resolve_ref("@e1") is not None
+            session.push_history("https://c")
+            session.push_history("https://c2")
 
-        has_survivor = await session.close_current_tab()
+            has_survivor = await session.close_current_tab()
 
-        assert has_survivor is True
-        assert c.closed is True
-        assert session.get_page() is b
-        assert session.refs.resolve("@e1") is None
-        assert session._history == ["https://b"]
-        assert session._history_index == 0
+            assert has_survivor is True
+            assert c.closed is True
+            assert session.get_page() is b
+            assert session.resolve_ref("@e1") is None
+            assert session._history == ["https://b"]
+            assert session._history_index == 0
+        finally:
+            session.clear_local_state()
 
     async def test_external_close_recovers_without_crash(self) -> None:
         """Active tab closed externally is not in ctx.pages; promote a survivor."""
@@ -140,7 +165,8 @@ class TestCloseCurrentTab:
     ) -> None:
         only = FakePage("https://only")
         session = _session_with_pages([only], [only], only)
-        _ = session.refs.load_from_ai_snapshot('- button "Go" [ref=e1]')
+        _ = await session.capture_snapshot()
+        assert session.resolve_ref("@e1") is not None
         session.push_history("https://only")
 
         has_survivor = await session.close_current_tab()
@@ -148,7 +174,7 @@ class TestCloseCurrentTab:
         assert has_survivor is False
         assert only.closed is True
         assert session.has_tabs is False
-        assert session.refs.resolve("@e1") is None
+        assert session.resolve_ref("@e1") is None
         assert session._history == []
         with pytest.raises(RuntimeError, match="no open Tab"):
             _ = session.get_page()
@@ -266,29 +292,33 @@ class TestBrowserRuntimeAndSessionTabs:
         _ = s2._attach_tab(cast(Page, cast(object, other)))
         s2._active_tab = cast(Page, cast(object, other))
 
-        tabs1 = await s1.get_tabs()
-        tabs2 = await s2.get_tabs()
-        assert [t["url"] for t in tabs1] == ["https://one", "https://two"]
-        assert [t["url"] for t in tabs2] == ["https://other"]
+        try:
+            tabs1 = await s1.get_tabs()
+            tabs2 = await s2.get_tabs()
+            assert [t["url"] for t in tabs1] == ["https://one", "https://two"]
+            assert [t["url"] for t in tabs2] == ["https://other"]
 
-        _ = s1.refs.load_from_ai_snapshot('- button "Btn" [ref=e1]')
-        s1.push_history("https://one")
-        s1.push_history("https://one/sub")
+            _ = await s1.capture_snapshot()
+            s1.push_history("https://one")
+            s1.push_history("https://one/sub")
 
-        # Switching to already-active tab keeps refs/history intact.
-        _ = await s1.switch_to_tab(0)
-        assert s1.refs.resolve("@e1") is not None
-        assert s1._history == ["https://one", "https://one/sub"]
+            # Switching to already-active tab keeps refs/history intact.
+            _ = await s1.switch_to_tab(0)
+            assert s1.resolve_ref("@e1") is not None
+            assert s1._history == ["https://one", "https://one/sub"]
 
-        # Switching to a different owned tab clears refs and resets history.
-        _ = await s1.switch_to_tab(1)
-        assert s1.get_page() is p2
-        assert p2.brought_to_front == 1
-        assert s1.refs.resolve("@e1") is None
-        assert s1._history == ["https://two"]
+            # Switching to a different owned tab clears refs and resets history.
+            _ = await s1.switch_to_tab(1)
+            assert s1.get_page() is p2
+            assert p2.brought_to_front == 1
+            assert s1.resolve_ref("@e1") is None
+            assert s1._history == ["https://two"]
 
-        with pytest.raises(IndexError, match="out of range"):
-            _ = await s2.switch_to_tab(1)
+            with pytest.raises(IndexError, match="out of range"):
+                _ = await s2.switch_to_tab(1)
+        finally:
+            s1.clear_local_state()
+            s2.clear_local_state()
 
 
 class TestProxyCredentialScoping:
@@ -585,52 +615,59 @@ class TestPopupAttributionAndExternalClose:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         pair = _make_shared_session_pair(monkeypatch)
-        _ = await pair.s1.ensure_tab()
-        pop1 = FakePage("https://pop1.test", "Pop1", context=pair.ctx)
-        pair.p1.emit_popup(pop1)
+        try:
+            _ = await pair.s1.ensure_tab()
+            pop1 = FakePage("https://pop1.test", "Pop1", context=pair.ctx)
+            pair.p1.emit_popup(pop1)
 
-        _ = pair.s1.refs.load_from_ai_snapshot('- button "Stay" [ref=e1]')
-        pair.s1.push_history("https://w1.test")
-        pair.s1.push_history("https://w1.test/next")
+            _ = await pair.s1.capture_snapshot()
+            pair.s1.push_history("https://w1.test")
+            pair.s1.push_history("https://w1.test/next")
 
-        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
-            pop1.emit_close()
+            with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+                pop1.emit_close()
 
-        assert [p.url for p in pair.s1.live_tabs()] == ["https://w1.test"]
-        assert pair.s1.get_page() is cast(Page, cast(object, pair.p1))
-        assert pair.s1.refs.resolve("@e1") is not None
-        assert pair.s1._history == ["https://w1.test", "https://w1.test/next"]
-        assert "Non-active Tab (https://pop1.test) closed externally" in caplog.text
-        assert "session=w1 browser=pool" in caplog.text
+            assert [p.url for p in pair.s1.live_tabs()] == ["https://w1.test"]
+            assert pair.s1.get_page() is cast(Page, cast(object, pair.p1))
+            assert pair.s1.resolve_ref("@e1") is not None
+            assert pair.s1._history == ["https://w1.test", "https://w1.test/next"]
+            assert "Non-active Tab (https://pop1.test) closed externally" in caplog.text
+            assert "session=w1 browser=pool" in caplog.text
+        finally:
+            pair.s1.clear_local_state()
 
     async def test_external_close_active_tab_promotes_neighbor_both_ends(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         pair = _make_shared_session_pair(monkeypatch)
-        _ = await pair.s1.ensure_tab()
-        pop1 = FakePage("https://pop1.test", "Pop1", context=pair.ctx)
-        pop2 = FakePage("https://pop2.test", "Pop2", context=pair.ctx)
-        pair.p1.emit_popup(pop1)
-        pop1.emit_popup(pop2)
+        try:
+            _ = await pair.s1.ensure_tab()
+            pop1 = FakePage("https://pop1.test", "Pop1", context=pair.ctx)
+            pop2 = FakePage("https://pop2.test", "Pop2", context=pair.ctx)
+            pair.p1.emit_popup(pop1)
+            pop1.emit_popup(pop2)
 
-        # Close active index 2 -> promotes index 1 (pop1).
-        _ = await pair.s1.switch_to_tab(2)
-        _ = pair.s1.refs.load_from_ai_snapshot('- button "Pop2" [ref=e1]')
-        pair.s1.push_history("https://pop2.test/sub")
-        with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
-            pop2.emit_close()
+            # Close active index 2 -> promotes index 1 (pop1).
+            _ = await pair.s1.switch_to_tab(2)
+            _ = await pair.s1.capture_snapshot()
+            assert pair.s1.resolve_ref("@e1") is not None
+            pair.s1.push_history("https://pop2.test/sub")
+            with caplog.at_level(logging.INFO, logger="camoufox_cli.session"):
+                pop2.emit_close()
 
-        assert pair.s1.get_page() is cast(Page, cast(object, pop1))
-        assert pair.s1.refs.resolve("@e1") is None
-        assert pair.s1._history == ["https://pop1.test"]
-        assert "Active Tab (https://pop2.test) closed externally" in caplog.text
-        assert "session=w1 browser=pool" in caplog.text
+            assert pair.s1.get_page() is cast(Page, cast(object, pop1))
+            assert pair.s1.resolve_ref("@e1") is None
+            assert pair.s1._history == ["https://pop1.test"]
+            assert "Active Tab (https://pop2.test) closed externally" in caplog.text
+            assert "session=w1 browser=pool" in caplog.text
 
-        # Close active index 0 after switching to index 0 -> promotes remaining tab.
-        _ = await pair.s1.switch_to_tab(0)
-        pair.p1.emit_close()
-        assert pair.s1.get_page() is cast(Page, cast(object, pop1))
-        assert [p.url for p in pair.s1.live_tabs()] == ["https://pop1.test"]
+            # Close active index 0 after switching to index 0 -> promotes remaining tab.
+            _ = await pair.s1.switch_to_tab(0)
+            pair.p1.emit_close()
+            assert pair.s1.get_page() is cast(Page, cast(object, pop1))
+            assert [p.url for p in pair.s1.live_tabs()] == ["https://pop1.test"]
+        finally:
+            pair.s1.clear_local_state()
 
     async def test_external_close_last_tab_clears_state_and_invokes_callback(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -638,7 +675,8 @@ class TestPopupAttributionAndExternalClose:
         closed: list[Session] = []
         pair = _make_shared_session_pair(monkeypatch, on_last_tab_closed=closed.append)
         _ = await pair.s1.ensure_tab()
-        _ = pair.s1.refs.load_from_ai_snapshot('- button "Go" [ref=e1]')
+        _ = await pair.s1.capture_snapshot()
+        assert pair.s1.resolve_ref("@e1") is not None
         pair.s1.push_history("https://w1.test")
         _ = await pair.s1.tabs_if_changed()
 
@@ -649,7 +687,7 @@ class TestPopupAttributionAndExternalClose:
         assert pair.s1.has_tabs is False
         assert pair.s1._tabs == []
         assert not any(pair.p1._listeners.values())
-        assert pair.s1.refs.resolve("@e1") is None
+        assert pair.s1.resolve_ref("@e1") is None
         assert pair.s1._history == []
         assert pair.s1._last_tab_sig is None
         assert "Last Tab (https://w1.test) closed externally" in caplog.text

@@ -11,7 +11,7 @@ from typing import cast
 
 from humantyping import HumanTyper
 from playwright._impl._api_structures import SetCookieParam
-from playwright.async_api import Locator, Page
+from playwright.async_api import Locator
 from pydantic import JsonValue, ValidationError
 
 from .launch_config import LaunchConfigConflictError
@@ -63,10 +63,9 @@ from .models import (
     WaitParams,
     command_adapter,
 )
-from .observer import PageObserver
+from .observation import SettledTab
 from .protocol import error_response, ok_response
 from .session import Session
-from .snapshots import PageSnapshotState, SnapshotOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -180,82 +179,44 @@ async def _execute_observed(session: Session, command: Command) -> Response:
         session.name,
         session.browser_id,
     )
-    page_before: Page | None = session.get_page() if session.has_tabs else None
-    before_state: PageSnapshotState | None = (
-        session.snapshots.get_state(page_before) if page_before is not None else None
+    observation = await session.observe_action(
+        lambda: _dispatch(session, command),
+        should_observe=lambda resp: isinstance(resp, OkResponse),
     )
-
-    observer: PageObserver | None = None
-    armed_page: Page | None = None
-    if page_before is not None:
-        observer = PageObserver(session.settle_config)
-        await observer.arm(page_before)
-        armed_page = page_before
-
-    try:
-        response = await _dispatch(session, command)
-        if not isinstance(response, OkResponse) or not session.has_tabs:
-            return response
-
-        page_after = session.get_page()
-        url_after_dispatch = page_after.url
-
-        if observer is None or page_after is not page_before:
-            if observer is not None and armed_page is not None:
-                await observer.disarm(armed_page)
-            observer = PageObserver(session.settle_config)
-            await observer.arm(page_after)
-            armed_page = page_after
-            baseline: PageSnapshotState | None = None
-        else:
-            baseline = before_state
-
-        _ = await observer.wait_until_settled(page_after)
-        await _sync_post_settle_metadata(
-            session,
-            command,
-            response,
-            page_after=page_after,
-            same_page=page_after is page_before,
-            url_after_dispatch=url_after_dispatch,
-        )
-        outcome = await session.snapshots.capture_after_action(
-            page_after, session.refs, baseline
-        )
-        _attach_snapshot_outcome(response, outcome)
+    response = observation.value
+    if not isinstance(response, OkResponse) or observation.settled is None:
         return response
-    finally:
-        if observer is not None and armed_page is not None:
-            await observer.disarm(armed_page)
+
+    await _apply_post_settle_updates(session, command, response, observation.settled)
+    return response
 
 
-async def _sync_post_settle_metadata(
+async def _apply_post_settle_updates(
     session: Session,
     command: Command,
     response: OkResponse,
-    *,
-    page_after: Page,
-    same_page: bool,
-    url_after_dispatch: str,
+    settled: SettledTab,
 ) -> None:
-    if (
-        isinstance(command, ClickCommand)
-        and same_page
-        and page_after.url != url_after_dispatch
+    if isinstance(command, OpenCommand) or (
+        isinstance(command, ClickCommand) and settled.url_changed
     ):
-        session.push_history(page_after.url)
+        logger.debug(
+            "Recording navigation history %s after %s (session=%s browser=%s)",
+            settled.url,
+            command.action,
+            session.name,
+            session.browser_id,
+        )
+        session.push_history(settled.url)
 
-    if isinstance(command, (OpenCommand, BackCommand, ForwardCommand)):
-        if response.data is None:
-            response.data = ResponseData()
-        response.data.url = page_after.url
-        response.data.title = await page_after.title()
-
-
-def _attach_snapshot_outcome(response: OkResponse, outcome: SnapshotOutcome) -> None:
     if response.data is None:
         response.data = ResponseData()
 
+    if isinstance(command, (OpenCommand, BackCommand, ForwardCommand)):
+        response.data.url = settled.url
+        response.data.title = await settled.tab.title()
+
+    outcome = settled.snapshot
     response.data.snapshot_path = outcome.file_path
     if outcome.kind == "full":
         response.data.snapshot = outcome.content
@@ -342,7 +303,7 @@ async def _dispatch(session: Session, command: Command) -> Response:
 
 def _resolve_ref(session: Session, ref_str: str) -> Locator:
     """Resolve a ref string to an ``aria-ref=`` locator, or raise."""
-    entry = session.refs.resolve(ref_str)
+    entry = session.resolve_ref(ref_str)
     if entry is None:
         raise ValueError(
             f"Ref @{ref_str.lstrip('@')} not found. "
@@ -367,25 +328,21 @@ async def _cmd_open(session: Session, cmd_id: str, params: OpenParams) -> Respon
         return error_response(cmd_id, str(e))
 
     _ = await page.goto(url, wait_until="domcontentloaded")
-
-    session.push_history(page.url)
-    return ok_response(cmd_id, {"url": page.url, "title": await page.title()})
+    return ok_response(cmd_id)
 
 
 async def _cmd_back(session: Session, cmd_id: str) -> Response:
     url = await session.go_back()
     if url is None:
         return error_response(cmd_id, "No previous page in history")
-    page = session.get_page()
-    return ok_response(cmd_id, {"url": page.url, "title": await page.title()})
+    return ok_response(cmd_id)
 
 
 async def _cmd_forward(session: Session, cmd_id: str) -> Response:
     url = await session.go_forward()
     if url is None:
         return error_response(cmd_id, "No next page in history")
-    page = session.get_page()
-    return ok_response(cmd_id, {"url": page.url, "title": await page.title()})
+    return ok_response(cmd_id)
 
 
 async def _cmd_reload(session: Session, cmd_id: str) -> Response:
@@ -415,10 +372,7 @@ async def _cmd_close(session: Session, cmd_id: str) -> Response:
 async def _cmd_snapshot(
     session: Session, cmd_id: str, params: SnapshotParams
 ) -> Response:
-    page = session.get_page()
-    outcome = await session.snapshots.capture_explicit(
-        page,
-        session.refs,
+    outcome = await session.capture_snapshot(
         selector=params.selector,
         interactive=params.interactive,
     )
@@ -438,7 +392,6 @@ async def _cmd_click(session: Session, cmd_id: str, params: RefParams) -> Respon
         return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(session, params.ref)
     page = session.get_page()
-    url_before = page.url
 
     # Issue real trusted click (force=True bypasses the actionability check, so
     # sticky headers/overlays intercepting pointer events no longer time it out).
@@ -458,9 +411,6 @@ async def _cmd_click(session: Session, cmd_id: str, params: RefParams) -> Respon
     else:
         await locator.click(force=True)
 
-    url_after = page.url
-    if url_after != url_before:
-        session.push_history(url_after)
     return ok_response(cmd_id)
 
 
