@@ -11,7 +11,7 @@ from .browser import BrowserRuntime
 from .observer import DEFAULT_SETTLE_CONFIG, SettleConfig
 from .refs import RefRegistry
 from .snapshots import SnapshotStore
-from .types import DEFAULT_SESSION, BrowserLaunchConfig, Tab
+from .types import DEFAULT_SESSION, BrowserLaunchOptions, Tab
 
 logger = logging.getLogger(__name__)
 
@@ -214,14 +214,19 @@ class Session:
         )
 
     async def ensure_tab(
-        self, config: BrowserLaunchConfig | None = None, *, headless: bool = True
+        self,
+        launch_options: BrowserLaunchOptions | None = None,
     ) -> Page:
         """Return the active Tab, or launch/attach to the Browser to acquire one."""
         if self._active_tab is not None:
+            if launch_options is not None:
+                self.browser.check_launch_options(
+                    launch_options, session_name=self.name
+                )
             return self._active_tab
 
         page = await self.browser.open_initial_or_new_tab(
-            config=config, headless=headless
+            launch_options=launch_options, session_name=self.name
         )
         _ = self._attach_tab(page)
         self._active_tab = page

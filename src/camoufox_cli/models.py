@@ -22,7 +22,12 @@ from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
-from .types import DEFAULT_IDLE_TIMEOUT, DEFAULT_SESSION, Tab
+from .types import (
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_SESSION,
+    BrowserLaunchOptions,
+    Tab,
+)
 
 # ===========================================================================
 # Wire protocol — commands
@@ -63,13 +68,24 @@ class SessionCommandBase(_Command):
 
 class OpenParams(_Params):
     url: str
-    headless: bool = True
+    headless: bool | None = None
     timeout: float = Field(default=DEFAULT_IDLE_TIMEOUT, ge=0)
     persistent: str | None = None
     proxy: str | None = None
-    geoip: bool = True
+    geoip: bool | None = None
     locale: str | None = None
     clone_from: str | None = None
+
+    def launch_options(self) -> BrowserLaunchOptions:
+        """Convert wire launch fields into explicit ``BrowserLaunchOptions``."""
+        return BrowserLaunchOptions(
+            headless=self.headless,
+            persistent=self.persistent,
+            proxy=self.proxy,
+            geoip=self.geoip,
+            locale=self.locale,
+            clone_from=self.clone_from,
+        )
 
 
 class OpenCommand(SessionCommandBase):

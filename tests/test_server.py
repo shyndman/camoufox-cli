@@ -17,7 +17,7 @@ from playwright.async_api import BrowserContext, Page
 
 import camoufox_cli.commands as commands_mod
 import camoufox_cli.registry as registry_mod
-from camoufox_cli.browser import BrowserRuntime
+from camoufox_cli.browser import BrowserRuntime, LaunchConfigConflictError
 from camoufox_cli.foundation.runtime_guard import (
     DaemonAlreadyRunningError,
     DaemonRuntimeGuard,
@@ -37,7 +37,17 @@ from camoufox_cli.protocol import error_response, ok_response
 from camoufox_cli.registry import IdleTimer, _inject_tab_changes
 from camoufox_cli.server import DaemonServer
 from camoufox_cli.session import Session
-from camoufox_cli.types import BrowserLaunchConfig, Tab, resolve_runtime_paths
+from camoufox_cli.types import (
+    FLAG_CLONE_FROM,
+    FLAG_HEADED,
+    FLAG_LOCALE,
+    FLAG_NO_GEOIP,
+    FLAG_PERSISTENT,
+    FLAG_PROXY,
+    BrowserLaunchConfig,
+    Tab,
+    resolve_runtime_paths,
+)
 
 
 class _StubPage:
@@ -341,38 +351,28 @@ def _install_fake_browser_ops(
 ) -> None:
     """Patch BrowserRuntime launch/close and command execution for unit tests."""
 
-    async def _fake_open_tab(
+    async def _fake_launch_unlocked(
         self: BrowserRuntime,
-        config: BrowserLaunchConfig | None = None,
-        *,
-        headless: bool = True,
+        config: BrowserLaunchConfig,
     ) -> Page:
-        async with self._launch_lock:
-            if self._camoufox is not None:
-                ctx = cast(_FakeContext, cast(object, self.get_context()))
-                return cast(Page, cast(object, await ctx.new_page()))
+        if launch_counts is not None:
+            launch_counts[self.browser_id] = launch_counts.get(self.browser_id, 0) + 1
+        if fail_once_browsers and self.browser_id in fail_once_browsers:
+            fail_once_browsers.remove(self.browser_id)
+            raise RuntimeError(f"Simulated launch failure for {self.browser_id}")
+        if blocked_launch_browsers and self.browser_id in blocked_launch_browsers:
+            await asyncio.sleep(0.05)
 
-            effective = config or BrowserLaunchConfig(headless=headless)
-            if launch_counts is not None:
-                launch_counts[self.browser_id] = (
-                    launch_counts.get(self.browser_id, 0) + 1
-                )
-            if fail_once_browsers and self.browser_id in fail_once_browsers:
-                fail_once_browsers.remove(self.browser_id)
-                raise RuntimeError(f"Simulated launch failure for {self.browser_id}")
-            if blocked_launch_browsers and self.browser_id in blocked_launch_browsers:
-                await asyncio.sleep(0.05)
-
-            ctx = _FakeContext()
-            page = await ctx.new_page()
-            self._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
-            self._context = cast(BrowserContext, cast(object, ctx))
-            self._launch_config = effective
-            if launch_configs is not None:
-                launch_configs[self.browser_id] = effective
-            if contexts_by_browser is not None:
-                contexts_by_browser[self.browser_id] = ctx
-            return cast(Page, cast(object, page))
+        ctx = _FakeContext()
+        page = await ctx.new_page()
+        self._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
+        self._context = cast(BrowserContext, cast(object, ctx))
+        self._launch_config = config
+        if launch_configs is not None:
+            launch_configs[self.browser_id] = config
+        if contexts_by_browser is not None:
+            contexts_by_browser[self.browser_id] = ctx
+        return cast(Page, cast(object, page))
 
     async def _fake_close(self: BrowserRuntime) -> None:
         async with self._launch_lock:
@@ -385,7 +385,7 @@ def _install_fake_browser_ops(
                     browser_closes.get(self.browser_id, 0) + 1
                 )
 
-    monkeypatch.setattr(BrowserRuntime, "open_initial_or_new_tab", _fake_open_tab)
+    monkeypatch.setattr(BrowserRuntime, "_launch_unlocked", _fake_launch_unlocked)
     monkeypatch.setattr(BrowserRuntime, "close", _fake_close)
 
     orig_execute = commands_mod.execute_command
@@ -401,15 +401,12 @@ def _install_fake_browser_ops(
             if isinstance(command, OpenCommand):
                 if not command.params.url:
                     return error_response(command.id, "Missing 'url' parameter")
-                cfg = BrowserLaunchConfig(
-                    headless=command.params.headless,
-                    persistent=command.params.persistent,
-                    proxy=command.params.proxy,
-                    geoip=command.params.geoip,
-                    locale=command.params.locale,
-                    clone_from=command.params.clone_from,
-                )
-                page = await session.ensure_tab(config=cfg)
+                try:
+                    page = await session.ensure_tab(
+                        launch_options=command.params.launch_options()
+                    )
+                except LaunchConfigConflictError as e:
+                    return error_response(command.id, str(e))
                 if pages_by_session is not None:
                     pages_by_session.setdefault(sess, []).append(
                         cast(_FakePage, cast(object, page))
@@ -1950,3 +1947,383 @@ class TestDynamicTabLifecycle:
             if not task.done():
                 server._request_shutdown("test cleanup")
                 _ = await asyncio.wait_for(task, timeout=2.0)
+
+
+class TestLaunchFlagConflicts:
+    async def test_standalone_renavigation_omitted_matching_and_conflicts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(monkeypatch, pages_by_session=pages_by_session)
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        initial_params: dict[str, object] = {
+            "url": "https://one.test",
+            "headless": False,
+            "persistent": str(tmp_path / "prof-solo"),
+            "proxy": "http://127.0.0.1:8080",
+            "geoip": False,
+            "locale": "en-US",
+        }
+        try:
+            r0 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o0",
+                    "action": "open",
+                    "session": "solo",
+                    "params": initial_params,
+                },
+            )
+            assert isinstance(r0, OkResponse)
+
+            # Omitting launch flags on re-navigation succeeds.
+            r_omit = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o_omit",
+                    "action": "open",
+                    "session": "solo",
+                    "params": {"url": "https://two.test"},
+                },
+            )
+            assert isinstance(r_omit, OkResponse)
+            assert pages_by_session["solo"][0].url == "https://two.test"
+
+            # Repeating matching explicit launch flags succeeds.
+            r_match = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o_match",
+                    "action": "open",
+                    "session": "solo",
+                    "params": {**initial_params, "url": "https://three.test"},
+                },
+            )
+            assert isinstance(r_match, OkResponse)
+            assert pages_by_session["solo"][0].url == "https://three.test"
+
+            # Every conflicting explicit flag fails loudly without navigating.
+            conflict_cases: list[tuple[dict[str, object], str]] = [
+                ({"headless": True}, FLAG_HEADED),
+                ({"persistent": str(tmp_path / "other")}, FLAG_PERSISTENT),
+                ({"proxy": "http://127.0.0.1:9090"}, FLAG_PROXY),
+                ({"geoip": True}, FLAG_NO_GEOIP),
+                ({"locale": "fr-FR"}, FLAG_LOCALE),
+                ({"clone_from": str(tmp_path / "seed")}, FLAG_CLONE_FROM),
+            ]
+            with caplog.at_level(logging.WARNING, logger="camoufox_cli.browser"):
+                for i, (override, expected_flag) in enumerate(conflict_cases):
+                    resp = await _send_async_command(
+                        server.socket_path,
+                        {
+                            "id": f"bad_{i}",
+                            "action": "open",
+                            "session": "solo",
+                            "params": {"url": "https://blocked.test", **override},
+                        },
+                    )
+                    assert isinstance(resp, ErrorResponse)
+                    assert expected_flag in resp.error
+                    assert pages_by_session["solo"][0].url == "https://three.test"
+
+            assert "Rejected conflicting launch flags" in caplog.text
+            assert "session=solo browser=solo shared=False" in caplog.text
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cs", "action": "close", "session": "solo", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_shared_browser_tenant_join_and_renavigation_conflicts(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        contexts: dict[str, _FakeContext] = {}
+        pages_by_session: dict[str, list[_FakePage]] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            contexts_by_browser=contexts,
+            pages_by_session=pages_by_session,
+        )
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        initial_params: dict[str, object] = {
+            "url": "https://w1.test",
+            "headless": False,
+            "persistent": str(tmp_path / "prof-pool"),
+            "proxy": "http://127.0.0.1:8080",
+            "geoip": False,
+            "locale": "en-US",
+        }
+        try:
+            r1 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": initial_params,
+                },
+            )
+            assert isinstance(r1, OkResponse)
+
+            # Peer joining with omitted flags succeeds.
+            r2 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {"url": "https://w2.test"},
+                },
+            )
+            assert isinstance(r2, OkResponse)
+
+            # Peer joining with matching explicit flags succeeds.
+            r3 = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ow3",
+                    "action": "open",
+                    "session": "w3",
+                    "share": "pool",
+                    "params": {**initial_params, "url": "https://w3.test"},
+                },
+            )
+            assert isinstance(r3, OkResponse)
+            assert len(contexts["pool"].pages) == 3
+
+            # Conflicting join leaves no Tab and no leaked Session in registry.
+            with caplog.at_level(logging.WARNING, logger="camoufox_cli.browser"):
+                bad_join = await _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": "bad_join",
+                        "action": "open",
+                        "session": "w_bad",
+                        "share": "pool",
+                        "params": {
+                            "url": "https://bad.test",
+                            "headless": True,
+                            "locale": "de-DE",
+                        },
+                    },
+                )
+            assert isinstance(bad_join, ErrorResponse)
+            assert "Shared Browser 'pool'" in bad_join.error
+            assert FLAG_HEADED in bad_join.error
+            assert FLAG_LOCALE in bad_join.error
+            assert len(contexts["pool"].pages) == 3
+            assert "session=w_bad browser=pool shared=True" in caplog.text
+
+            ls = await _send_async_command(
+                server.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+            )
+            assert isinstance(ls, OkResponse) and ls.data is not None
+            assert [s.name for s in ls.data.sessions or []] == ["w1", "w2", "w3"]
+
+            # Active Tenant re-navigating with conflicting flags fails.
+            bad_renav = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "bad_renav",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {
+                        "url": "https://blocked.test",
+                        "proxy": "http://127.0.0.1:9999",
+                    },
+                },
+            )
+            assert isinstance(bad_renav, ErrorResponse)
+            assert FLAG_PROXY in bad_renav.error
+            assert pages_by_session["w1"][0].url == "https://w1.test"
+
+            # Shared Browser launched with --clone-from checks matching & conflicting.
+            seed_dir = str(tmp_path / "seed")
+            r_clone = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "oc1",
+                    "action": "open",
+                    "session": "cw1",
+                    "share": "cloned_pool",
+                    "params": {"url": "https://c1.test", "clone_from": seed_dir},
+                },
+            )
+            assert isinstance(r_clone, OkResponse)
+
+            r_clone_match = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "oc2",
+                    "action": "open",
+                    "session": "cw2",
+                    "share": "cloned_pool",
+                    "params": {"url": "https://c2.test", "clone_from": seed_dir},
+                },
+            )
+            assert isinstance(r_clone_match, OkResponse)
+
+            r_clone_bad = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "oc3",
+                    "action": "open",
+                    "session": "cw3",
+                    "share": "cloned_pool",
+                    "params": {
+                        "url": "https://c3.test",
+                        "clone_from": str(tmp_path / "other-seed"),
+                    },
+                },
+            )
+            assert isinstance(r_clone_bad, ErrorResponse)
+            assert FLAG_CLONE_FROM in r_clone_bad.error
+        finally:
+            for s in ("w1", "w2", "w3", "cw1", "cw2"):
+                _ = await _send_async_command(
+                    server.socket_path,
+                    {"id": f"c_{s}", "action": "close", "session": s, "params": {}},
+                )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_concurrent_shared_browser_launch_rejects_conflicting_peer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch_counts: dict[str, int] = {}
+        contexts: dict[str, _FakeContext] = {}
+        _install_fake_browser_ops(
+            monkeypatch,
+            blocked_launch_browsers={"race"},
+            launch_counts=launch_counts,
+            contexts_by_browser=contexts,
+        )
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            t1 = asyncio.create_task(
+                _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": "o1",
+                        "action": "open",
+                        "session": "w1",
+                        "share": "race",
+                        "params": {"url": "https://w1.test", "locale": "en-US"},
+                    },
+                )
+            )
+            await asyncio.sleep(0.01)
+            t2 = asyncio.create_task(
+                _send_async_command(
+                    server.socket_path,
+                    {
+                        "id": "o2",
+                        "action": "open",
+                        "session": "w2",
+                        "share": "race",
+                        "params": {"url": "https://w2.test", "locale": "fr-FR"},
+                    },
+                )
+            )
+
+            r1, r2 = await asyncio.gather(t1, t2)
+            assert isinstance(r1, OkResponse)
+            assert isinstance(r2, ErrorResponse)
+            assert FLAG_LOCALE in r2.error
+            assert launch_counts == {"race": 1}
+            assert len(contexts["race"].pages) == 1
+
+            ls = await _send_async_command(
+                server.socket_path, {"id": "ls", "action": "sessions", "params": {}}
+            )
+            assert isinstance(ls, OkResponse) and ls.data is not None
+            assert ls.data.sessions == [
+                SessionInfo(name="w1", browser="race", shared=True)
+            ]
+        finally:
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cw1", "action": "close", "session": "w1", "params": {}},
+            )
+            _ = await asyncio.wait_for(task, timeout=2.0)
+
+    async def test_closing_browser_allows_relaunch_with_different_flags(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        launch_configs: dict[str, BrowserLaunchConfig] = {}
+        _install_fake_browser_ops(monkeypatch, launch_configs=launch_configs)
+        server = _tmp_server(tmp_path)
+        task = asyncio.create_task(server.serve(install_signals=False))
+        await _wait_for_socket(server.socket_path)
+
+        try:
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "ok",
+                    "action": "open",
+                    "session": "keeper",
+                    "params": {"url": "https://keeper.test"},
+                },
+            )
+            _ = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o1",
+                    "action": "open",
+                    "session": "w1",
+                    "share": "pool",
+                    "params": {"url": "https://one.test", "locale": "en-US"},
+                },
+            )
+            assert launch_configs["pool"].locale == "en-US"
+
+            _ = await _send_async_command(
+                server.socket_path,
+                {"id": "cw1", "action": "close", "session": "w1", "params": {}},
+            )
+
+            # Re-creating 'pool' after last Tenant closed accepts different flags.
+            r_relaunch = await _send_async_command(
+                server.socket_path,
+                {
+                    "id": "o2",
+                    "action": "open",
+                    "session": "w2",
+                    "share": "pool",
+                    "params": {
+                        "url": "https://two.test",
+                        "headless": False,
+                        "locale": "ja-JP",
+                    },
+                },
+            )
+            assert isinstance(r_relaunch, OkResponse)
+            assert launch_configs["pool"] == BrowserLaunchConfig(
+                headless=False, locale="ja-JP"
+            )
+        finally:
+            for s in ("keeper", "w2"):
+                _ = await _send_async_command(
+                    server.socket_path,
+                    {"id": f"c_{s}", "action": "close", "session": s, "params": {}},
+                )
+            _ = await asyncio.wait_for(task, timeout=2.0)

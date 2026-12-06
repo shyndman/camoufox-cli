@@ -9,9 +9,10 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 from typer.testing import CliRunner
 
 from camoufox_cli import operations as ops
@@ -478,6 +479,63 @@ class TestCli:
         cmd = cap["command"]
         assert isinstance(cmd, OpenCommand)
         assert cmd.params.geoip is False
+
+    def test_omitted_launch_flags_stay_none_on_wire_and_exclude_none_omits_them(
+        self, cap: dict[str, object]
+    ):
+        result = runner.invoke(app, ["open", "https://x"])
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        assert cmd.params.headless is None
+        assert cmd.params.persistent is None
+        assert cmd.params.proxy is None
+        assert cmd.params.geoip is None
+        assert cmd.params.locale is None
+        assert cmd.params.clone_from is None
+
+        wire = cast(
+            "dict[str, JsonValue]",
+            json.loads(command_adapter.dump_json(cmd, exclude_none=True)),
+        )
+        assert wire["params"] == {"url": "https://x", "timeout": 1800.0}
+
+    def test_explicit_launch_flags_appear_on_wire(
+        self, cap: dict[str, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(ops, "PROFILES_DIR", str(tmp_path))
+        (tmp_path / "seed").mkdir()
+        result = runner.invoke(
+            app,
+            [
+                "--headed",
+                "--proxy",
+                "http://127.0.0.1:8080",
+                "--no-geoip",
+                "--locale",
+                "de-DE",
+                "--clone-from",
+                "seed",
+                "open",
+                "https://x",
+            ],
+        )
+        assert result.exit_code == 0
+        cmd = cap["command"]
+        assert isinstance(cmd, OpenCommand)
+        wire = cast(
+            "dict[str, JsonValue]",
+            json.loads(command_adapter.dump_json(cmd, exclude_none=True)),
+        )
+        assert wire["params"] == {
+            "url": "https://x",
+            "headless": False,
+            "timeout": 1800.0,
+            "proxy": "http://127.0.0.1:8080",
+            "geoip": False,
+            "locale": "de-DE",
+            "clone_from": str(tmp_path / "seed"),
+        }
 
     def test_open_carries_all_launch_options(self, cap: dict[str, object]):
         result = runner.invoke(
@@ -1039,6 +1097,47 @@ class TestSendCommandRetrySafety:
         with pytest.raises(Exception) as exc:
             _ = send_command(missing, TitleCommand(id="r1"))
         assert not isinstance(exc.value, ResponseError)
+
+    def test_send_command_omits_unset_launch_flags_over_socket(self, tmp_path: Path):
+        sock_path = str(tmp_path / "wire.sock")
+        received: list[bytes] = []
+
+        def run() -> None:
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(sock_path)
+            srv.listen(1)
+            srv.settimeout(5)
+            conn: socket.socket
+            conn, _ = srv.accept()  # pyright: ignore[reportAny]
+            data = b""
+            while b"\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            received.append(data)
+            conn.sendall(b'{"id":"r1","success":true}\n')
+            conn.close()
+            srv.close()
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        time.sleep(0.05)
+
+        from camoufox_cli.models import OpenParams
+
+        resp = send_command(
+            sock_path,
+            OpenCommand(id="r1", params=OpenParams(url="https://example.com")),
+        )
+        t.join(timeout=5)
+        assert resp.success is True
+        wire = cast(
+            "dict[str, JsonValue]",
+            json.loads(received[0].decode("utf-8").strip()),
+        )
+        assert "share" not in wire
+        assert wire["params"] == {"url": "https://example.com", "timeout": 1800.0}
 
 
 class TestFlagsValidation:

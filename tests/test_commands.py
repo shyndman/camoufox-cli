@@ -1,18 +1,24 @@
 """Tests for command dispatch and execution logic."""
 
+import logging
 import os
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 import pytest
-from playwright.async_api import Page
+from playwright.async_api import BrowserContext, Page
 
 from camoufox_cli.browser import BrowserRuntime
 from camoufox_cli.commands import execute
-from camoufox_cli.models import OkResponse
+from camoufox_cli.models import ErrorResponse, OkResponse
 from camoufox_cli.session import Session
-from camoufox_cli.types import BrowserLaunchConfig
+from camoufox_cli.types import (
+    FLAG_HEADED,
+    FLAG_LOCALE,
+    BrowserLaunchConfig,
+    BrowserLaunchOptions,
+)
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")
 
@@ -209,6 +215,50 @@ class _ClosedPage:
         raise RuntimeError("Target page, context or browser has been closed")
 
 
+class _StubLocator:
+    async def aria_snapshot(self, *, mode: str = "default") -> str:
+        del mode
+        return '- heading "Hi" [ref=e1]'
+
+
+class _StubOpenPage:
+    def __init__(self, url: str = "https://example.com") -> None:
+        self.url: str = url
+        self.goto_urls: list[str] = []
+
+    def on(self, event: str, fn: object) -> None:
+        del event, fn
+
+    def remove_listener(self, event: str, fn: object) -> None:
+        del event, fn
+
+    async def goto(self, url: str, *, wait_until: str = "load") -> None:
+        del wait_until
+        self.goto_urls.append(url)
+        self.url = url
+
+    async def title(self) -> str:
+        return "Example"
+
+    async def evaluate(self, js: str, arg: object = None) -> object:
+        del js
+        if isinstance(arg, list):
+            return "doc1"
+        return None
+
+    async def wait_for_timeout(self, ms: float) -> None:
+        del ms
+
+    def locator(self, selector: str) -> _StubLocator:
+        del selector
+        return _StubLocator()
+
+
+class _CapturedOpenCall(NamedTuple):
+    launch_options: BrowserLaunchOptions | None
+    session_name: str | None
+
+
 class TestOpenFailure:
     async def test_open_fails_loudly_when_browser_or_tab_has_been_closed(
         self, monkeypatch: pytest.MonkeyPatch
@@ -219,10 +269,12 @@ class TestOpenFailure:
         close_calls = 0
 
         async def _open_tab(
-            config: BrowserLaunchConfig | None = None, *, headless: bool = True
+            launch_options: BrowserLaunchOptions | None = None,
+            *,
+            session_name: str | None = None,
         ) -> Page:
             nonlocal launch_calls
-            del config, headless
+            del launch_options, session_name
             launch_calls += 1
             return cast(Page, cast(object, closed_page))
 
@@ -244,54 +296,51 @@ class TestOpenFailure:
         assert launch_calls == 0
         assert close_calls == 0
 
+    @pytest.mark.parametrize(
+        ("extra_params", "expected_options"),
+        [
+            (
+                {
+                    "headless": False,
+                    "timeout": 42,
+                    "persistent": "/tmp/prof",
+                    "proxy": "http://127.0.0.1:8888",
+                    "geoip": False,
+                    "locale": "fr-FR",
+                },
+                BrowserLaunchOptions(
+                    headless=False,
+                    persistent="/tmp/prof",
+                    proxy="http://127.0.0.1:8888",
+                    geoip=False,
+                    locale="fr-FR",
+                    clone_from=None,
+                ),
+            ),
+            ({}, BrowserLaunchOptions()),
+        ],
+    )
     async def test_open_passes_launch_config_to_browser_runtime(
-        self, monkeypatch: pytest.MonkeyPatch
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        extra_params: dict[str, object],
+        expected_options: BrowserLaunchOptions,
     ) -> None:
         runtime = BrowserRuntime(browser_id="cfg")
         session = Session(name="cfg", browser=runtime)
-        captured: list[BrowserLaunchConfig | None] = []
-
-        class _FakeLocator:
-            async def aria_snapshot(self, *, mode: str = "default") -> str:
-                del mode
-                return '- heading "Hi" [ref=e1]'
-
-        class _FakePage:
-            url: str = "https://example.com"
-
-            def on(self, event: str, fn: object) -> None:
-                del event, fn
-
-            def remove_listener(self, event: str, fn: object) -> None:
-                del event, fn
-
-            async def goto(self, url: str, *, wait_until: str = "load") -> None:
-                del wait_until
-                self.url = url
-
-            async def title(self) -> str:
-                return "Example"
-
-            async def evaluate(self, js: str, arg: object = None) -> object:
-                del js
-                if isinstance(arg, list):
-                    return "doc1"
-                return None
-
-            async def wait_for_timeout(self, ms: float) -> None:
-                del ms
-
-            def locator(self, selector: str) -> _FakeLocator:
-                del selector
-                return _FakeLocator()
-
-        page = _FakePage()
+        captured: list[_CapturedOpenCall] = []
+        page = _StubOpenPage()
 
         async def _open_tab(
-            config: BrowserLaunchConfig | None = None, *, headless: bool = True
+            launch_options: BrowserLaunchOptions | None = None,
+            *,
+            session_name: str | None = None,
         ) -> Page:
-            del headless
-            captured.append(config)
+            captured.append(
+                _CapturedOpenCall(
+                    launch_options=launch_options, session_name=session_name
+                )
+            )
             runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
             runtime._context = object()  # pyright: ignore[reportAttributeAccessIssue]
             return cast(Page, cast(object, page))
@@ -304,28 +353,65 @@ class TestOpenFailure:
                 "id": "r1",
                 "action": "open",
                 "session": "cfg",
-                "params": {
-                    "url": "https://example.com",
-                    "headless": False,
-                    "timeout": 42,
-                    "persistent": "/tmp/prof",
-                    "proxy": "http://127.0.0.1:8888",
-                    "geoip": False,
-                    "locale": "fr-FR",
-                },
+                "params": {"url": "https://example.com", **extra_params},
             },
         )
         assert isinstance(resp, OkResponse)
         assert captured == [
-            BrowserLaunchConfig(
-                headless=False,
-                persistent="/tmp/prof",
-                proxy="http://127.0.0.1:8888",
-                geoip=False,
-                locale="fr-FR",
-                clone_from=None,
-            )
+            _CapturedOpenCall(launch_options=expected_options, session_name="cfg")
         ]
+
+    async def test_open_rejects_conflicting_flags_on_active_session_without_navigating(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        page = _StubOpenPage()
+        runtime = BrowserRuntime(browser_id="solo")
+
+        async def _fake_launch_unlocked(config: BrowserLaunchConfig) -> Page:
+            runtime._camoufox = object()  # pyright: ignore[reportAttributeAccessIssue]
+            runtime._context = cast(BrowserContext, object())
+            runtime._launch_config = config
+            return cast(Page, cast(object, page))
+
+        monkeypatch.setattr(runtime, "_launch_unlocked", _fake_launch_unlocked)
+        session = Session(name="solo", browser=runtime)
+
+        first = await execute(
+            session,
+            {
+                "id": "r1",
+                "action": "open",
+                "session": "solo",
+                "params": {"url": "https://initial.test", "locale": "en-US"},
+            },
+        )
+        assert isinstance(first, OkResponse)
+        assert page.goto_urls == ["https://initial.test"]
+
+        with caplog.at_level(logging.WARNING, logger="camoufox_cli.browser"):
+            resp = await execute(
+                session,
+                {
+                    "id": "r2",
+                    "action": "open",
+                    "session": "solo",
+                    "params": {
+                        "url": "https://next.test",
+                        "headless": False,
+                        "locale": "fr-FR",
+                    },
+                },
+            )
+
+        assert isinstance(resp, ErrorResponse)
+        assert FLAG_HEADED in resp.error
+        assert FLAG_LOCALE in resp.error
+        assert page.goto_urls == ["https://initial.test"]
+        assert page.url == "https://initial.test"
+        assert "Rejected conflicting launch flags" in caplog.text
+        assert "session=solo browser=solo shared=False" in caplog.text
 
     async def test_close_tab_on_last_tab_returns_closed_true(self) -> None:
         class _ClosablePage:
