@@ -140,11 +140,14 @@ class Session:
             if tab not in keep:
                 _ = self._detach_tab(tab)
 
-    def _promote_survivor(self, survivor: Page) -> None:
-        """Activate ``survivor`` and reset refs and navigation history to it."""
-        self._active_tab = survivor
-        self.refs.clear()
-        self.reset_history(survivor.url)
+    def _select_tab(self, tab: Page) -> bool:
+        """Select ``tab`` as active, clearing refs and resetting history if changed."""
+        changed = tab is not self._active_tab
+        self._active_tab = tab
+        if changed:
+            self.refs.clear()
+            self.reset_history(tab.url)
+        return changed
 
     def _on_popup(self, popup: Page) -> None:
         """Attribute a dynamically opened popup Tab to this Session recursively."""
@@ -164,7 +167,7 @@ class Session:
         )
 
     def _on_tab_closed(self, page: Page) -> None:
-        """Remove an externally closed Tab and promote a survivor or tear down."""
+        """Remove an externally closed Tab and select a survivor or tear down."""
         closed_url = page.url
         was_active = page is self._active_tab
         idx = self._detach_tab(page)
@@ -185,14 +188,14 @@ class Session:
             return
 
         if was_active:
-            survivor_idx = idx - 1 if idx > 0 else 0
-            survivor = self._tabs[survivor_idx]
-            self._promote_survivor(survivor)
+            next_idx = idx - 1 if idx > 0 else 0
+            next_tab = self._tabs[next_idx]
+            _ = self._select_tab(next_tab)
             logger.info(
-                "Active Tab (%s) closed externally; promoted %s "
+                "Active Tab (%s) closed externally; selected %s "
                 + "(session=%s browser=%s shared=%s remaining_tabs=%d)",
                 closed_url,
-                survivor.url,
+                next_tab.url,
                 self.name,
                 self.browser_id,
                 self.is_shared,
@@ -300,13 +303,8 @@ class Session:
             raise IndexError(f"Tab index {index} out of range (0-{len(pages) - 1})")
 
         target = pages[index]
-        changed = target is not self._active_tab
-        self._active_tab = target
+        changed = self._select_tab(target)
         await target.bring_to_front()
-
-        if changed:
-            self.refs.clear()
-            self.reset_history(target.url)
 
         logger.info(
             "Switched to Tab %d (%s) session=%s browser=%s changed=%s",
@@ -323,25 +321,25 @@ class Session:
         pages = self._require_live_tabs()
         current = self._active_tab
         if current is None or current not in pages:
-            return await self._promote_after_external_close(pages)
+            return await self._select_after_external_close(pages)
 
         if len(pages) == 1:
             return await self._close_last_tab(pages[0])
 
         idx = pages.index(current)
         new_idx = idx - 1 if idx > 0 else 1
-        survivor = pages[new_idx]
+        next_tab = pages[new_idx]
 
         remaining = [p for p in pages if p is not current]
         self._detach_stale_tabs(set(remaining))
-        self._promote_survivor(survivor)
+        _ = self._select_tab(next_tab)
 
-        await survivor.bring_to_front()
+        await next_tab.bring_to_front()
         await current.close()
         logger.info(
             "Closed Tab %d; active Tab is now %s (session=%s browser=%s)",
             idx,
-            survivor.url,
+            next_tab.url,
             self.name,
             self.browser_id,
         )
@@ -363,17 +361,17 @@ class Session:
         )
         return False
 
-    async def _promote_after_external_close(self, pages: list[Page]) -> bool:
-        """Recover from external active-Tab closure by promoting the tail Tab."""
+    async def _select_after_external_close(self, pages: list[Page]) -> bool:
+        """Recover from external active-Tab closure by selecting the tail Tab."""
         self._detach_stale_tabs(set(pages))
 
-        survivor = pages[-1]
-        self._promote_survivor(survivor)
+        next_tab = pages[-1]
+        _ = self._select_tab(next_tab)
 
-        await survivor.bring_to_front()
+        await next_tab.bring_to_front()
         logger.info(
-            "Promoted surviving Tab %s after external close (session=%s browser=%s)",
-            survivor.url,
+            "Selected surviving Tab %s after external close (session=%s browser=%s)",
+            next_tab.url,
             self.name,
             self.browser_id,
         )
