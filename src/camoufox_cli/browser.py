@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -94,10 +95,14 @@ class BrowserLauncher(Protocol):
 
 
 class _CamoufoxLaunchedBrowser:
-    """Production ``LaunchedBrowser`` wrapping an entered ``AsyncCamoufox``."""
+    """Production ``LaunchedBrowser`` owning an entered ``AsyncExitStack``."""
 
-    def __init__(self, camoufox: AsyncCamoufox, context: BrowserContext) -> None:
-        self._camoufox: AsyncCamoufox = camoufox
+    def __init__(
+        self,
+        exit_stack: contextlib.AsyncExitStack,
+        context: BrowserContext,
+    ) -> None:
+        self._exit_stack: contextlib.AsyncExitStack = exit_stack
         self._context: BrowserContext = context
 
     @property
@@ -105,7 +110,7 @@ class _CamoufoxLaunchedBrowser:
         return self._context
 
     async def close(self) -> None:
-        _ = await self._camoufox.__aexit__(None, None, None)
+        await self._exit_stack.aclose()
 
 
 class CamoufoxLauncher:
@@ -114,25 +119,21 @@ class CamoufoxLauncher:
     async def launch(self, request: BrowserLaunchRequest) -> BrowserLaunchResult:
         _ensure_browser_installed()
 
-        camoufox = AsyncCamoufox(**request.launch_kwargs)
-        result = await camoufox.__aenter__()
+        # AsyncCamoufox only exposes an async context manager, but the Browser
+        # must stay open past launch() until close(). AsyncExitStack holds the
+        # entered context so close() (or rollback on error) can tear it down cleanly.
+        stack = contextlib.AsyncExitStack()
         try:
+            result = await stack.enter_async_context(
+                AsyncCamoufox(**request.launch_kwargs)
+            )
             initial = await _resolve_initial_context_page(result)
-        except Exception:
-            try:
-                _ = await camoufox.__aexit__(None, None, None)
-            except Exception:
-                logger.warning(
-                    "Error closing Camoufox after initial page failure "
-                    + "(browser=%s shared=%s)",
-                    request.browser_id,
-                    request.shared,
-                    exc_info=True,
-                )
+        except BaseException:
+            await stack.aclose()
             raise
 
         return BrowserLaunchResult(
-            browser=_CamoufoxLaunchedBrowser(camoufox, initial.context),
+            browser=_CamoufoxLaunchedBrowser(stack, initial.context),
             initial_page=initial.page,
         )
 
