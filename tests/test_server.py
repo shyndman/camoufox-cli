@@ -32,18 +32,19 @@ from camoufox_cli.launch_config import (
     BrowserLaunchConfig,
     LaunchConfigConflictError,
 )
-from camoufox_cli.models import (
+from camoufox_cli.protocol import (
     CloseCommand,
-    Command,
     ErrorResponse,
     OkResponse,
     OpenCommand,
     Response,
     ResponseData,
+    SessionCommand,
     SessionInfo,
-    response_adapter,
+    decode_response,
+    error_response,
+    ok_response,
 )
-from camoufox_cli.protocol import error_response, ok_response
 from camoufox_cli.registry import IdleTimer, _inject_tab_changes
 from camoufox_cli.server import DaemonServer
 from camoufox_cli.session import Session
@@ -243,7 +244,7 @@ async def _send_async_command(
         writer.write((json.dumps(cmd) + "\n").encode("utf-8"))
         await writer.drain()
         data = await reader.readuntil(b"\n")
-        return response_adapter.validate_json(data.decode("utf-8").strip())
+        return decode_response(data)
     finally:
         writer.close()
         await writer.wait_closed()
@@ -390,7 +391,7 @@ def _install_fake_browser_ops(
 
     orig_execute = commands_mod.execute_command
 
-    async def _spy_execute(session: Session, command: Command) -> Response:
+    async def _spy_execute(session: Session, command: SessionCommand) -> Response:
         sess = session.name
         if active_counter is not None and max_concurrent_by_session is not None:
             active_counter[sess] = active_counter.get(sess, 0) + 1

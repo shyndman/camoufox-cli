@@ -15,13 +15,13 @@ from typing import cast, override
 import pytest
 from playwright.async_api import Page
 
-from camoufox_cli.models import (
+from camoufox_cli.protocol import (
     ErrorResponse,
     OkResponse,
     Response,
     ResponseData,
     SessionInfo,
-    response_adapter,
+    decode_response,
 )
 from camoufox_cli.server import DaemonServer
 from camoufox_cli.types import Tab, resolve_runtime_paths
@@ -43,7 +43,7 @@ def send_command(sock_path: str, cmd: dict[str, object]) -> Response:
         if b"\n" in data:
             break
     s.close()
-    return response_adapter.validate_json(data.decode().strip())
+    return decode_response(data)
 
 
 def wait_for_socket(path: str, timeout: float = 10.0) -> None:
@@ -937,7 +937,7 @@ async def _send_async_command(sock_path: str, command: dict[str, object]) -> Res
         writer.write((json.dumps(command) + "\n").encode("utf-8"))
         await writer.drain()
         raw = await reader.readuntil(b"\n")
-        return response_adapter.validate_json(raw.decode("utf-8").strip())
+        return decode_response(raw)
     finally:
         writer.close()
         await writer.wait_closed()

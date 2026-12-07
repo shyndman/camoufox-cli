@@ -18,10 +18,82 @@ import logging
 import random
 import sys
 from pathlib import Path
+from typing import ClassVar
 
-from .models import IDENTITY_FILENAME, Config, Geo, Identity
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 logger = logging.getLogger(__name__)
+
+IDENTITY_FILENAME = "camoufox-cli.json"
+IDENTITY_VERSION = 1
+
+
+class Geo(BaseModel):
+    """Proxy-derived geolocation. Feeds ``Config`` via ``_merge_geo``."""
+
+    timezone: str
+    latitude: float
+    longitude: float
+    accuracy: float | None = None
+
+
+class Config(BaseModel):
+    """Camoufox ``config`` kwarg, also persisted inside the identity file.
+
+    Field names are Python-legal; the colon-bearing wire keys are aliases.
+    ``populate_by_name=True`` lets us construct with either; ``extra="allow"``
+    preserves any Camoufox config keys we don't model. Serialize for Camoufox /
+    disk with ``model_dump(by_alias=True, exclude_none=True)``.
+    """
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(
+        populate_by_name=True, extra="allow"
+    )
+
+    canvas_aa_offset: int | None = Field(
+        default=None,
+        validation_alias="canvas:aaOffset",
+        serialization_alias="canvas:aaOffset",
+    )
+    canvas_aa_cap_offset: bool | None = Field(
+        default=None,
+        validation_alias="canvas:aaCapOffset",
+        serialization_alias="canvas:aaCapOffset",
+    )
+    fonts_spacing_seed: int | None = Field(
+        default=None,
+        validation_alias="fonts:spacing_seed",
+        serialization_alias="fonts:spacing_seed",
+    )
+    timezone: str | None = None
+    geolocation_latitude: float | None = Field(
+        default=None,
+        validation_alias="geolocation:latitude",
+        serialization_alias="geolocation:latitude",
+    )
+    geolocation_longitude: float | None = Field(
+        default=None,
+        validation_alias="geolocation:longitude",
+        serialization_alias="geolocation:longitude",
+    )
+    geolocation_accuracy: float | None = Field(
+        default=None,
+        validation_alias="geolocation:accuracy",
+        serialization_alias="geolocation:accuracy",
+    )
+
+
+class Identity(BaseModel):
+    """Frozen device identity for a ``--persistent`` directory."""
+
+    version: int = IDENTITY_VERSION
+    created_at: str
+    os: str
+    locale: str | None = None
+    # fpgen fingerprint dict from camoufox.fingerprints.generate_fingerprint().
+    # Opaque to us — persisted as JSON and passed straight back to Camoufox.
+    fingerprint: dict[str, JsonValue]
+    config: Config = Field(default_factory=Config)
 
 
 def _host_os() -> str:

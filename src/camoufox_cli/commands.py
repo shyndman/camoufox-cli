@@ -12,97 +12,39 @@ from typing import cast
 from humantyping import HumanTyper
 from playwright._impl._api_structures import SetCookieParam
 from playwright.async_api import Locator
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
+from . import protocol
 from .launch_config import LaunchConfigConflictError
-from .models import (
-    BackCommand,
-    CheckCommand,
-    ClickCommand,
-    CloseCommand,
-    CloseTabCommand,
-    Command,
-    CookiesCommand,
+from .observation import SettledTab
+from .protocol import (
     CookiesParams,
     ErrorResponse,
-    EvalCommand,
     EvalParams,
-    FillCommand,
-    ForwardCommand,
-    HoverCommand,
     OkResponse,
-    OpenCommand,
     OpenParams,
     PathParams,
-    PdfCommand,
-    PressCommand,
     PressParams,
     RefParams,
     RefTextParams,
-    ReloadCommand,
     Response,
     ResponseData,
-    ScreenshotCommand,
     ScreenshotParams,
-    ScrollCommand,
     ScrollDirection,
     ScrollParams,
-    SelectCommand,
     SelectParams,
-    SnapshotCommand,
+    SessionCommand,
     SnapshotParams,
-    SwitchCommand,
     SwitchParams,
-    TabsCommand,
-    TextCommand,
     TextParams,
-    TitleCommand,
-    TypeCommand,
-    UrlCommand,
-    WaitCommand,
     WaitParams,
-    command_adapter,
+    decode_session_command,
+    error_response,
+    ok_response,
 )
-from .observation import SettledTab
-from .protocol import error_response, ok_response
 from .session import Session
 
 logger = logging.getLogger(__name__)
-
-# Session-scoped actions executed against a Session.
-_SESSION_ACTIONS = frozenset(
-    {
-        "open",
-        "back",
-        "forward",
-        "reload",
-        "url",
-        "title",
-        "close",
-        "snapshot",
-        "click",
-        "fill",
-        "type",
-        "select",
-        "check",
-        "hover",
-        "press",
-        "text",
-        "eval",
-        "screenshot",
-        "pdf",
-        "scroll",
-        "wait",
-        "tabs",
-        "switch",
-        "close-tab",
-        "cookies",
-    }
-)
-
-# Actions accepted by the daemon socket. ``install`` is CLI-only and never
-# reaches the daemon.
-_DAEMON_ACTIONS = _SESSION_ACTIONS | frozenset({"sessions"})
 
 # Mutating interaction and navigation commands wrapped in settle + snapshot.
 _OBSERVED_ACTIONS = frozenset(
@@ -125,22 +67,7 @@ _OBSERVED_ACTIONS = frozenset(
 )
 
 
-def parse_command_model(
-    raw: dict[str, object], *, allowed_actions: frozenset[str] = _DAEMON_ACTIONS
-) -> Command | ErrorResponse:
-    """Validate a raw command dict into a typed ``Command`` or ``ErrorResponse``."""
-    cmd_id = str(raw.get("id", "?"))
-    action = raw.get("action")
-    if action not in allowed_actions:
-        return error_response(cmd_id, f"Unknown action: {action}")
-
-    try:
-        return command_adapter.validate_python(raw)
-    except ValidationError as e:
-        return error_response(cmd_id, _format_validation_error(e))
-
-
-async def execute_command(session: Session, command: Command) -> Response:
+async def execute_command(session: Session, command: SessionCommand) -> Response:
     """Execute a validated Session-scoped command against ``session``."""
     try:
         if command.action in _OBSERVED_ACTIONS:
@@ -158,19 +85,15 @@ async def execute_command(session: Session, command: Command) -> Response:
 
 
 async def execute(session: Session, raw: dict[str, object]) -> Response:
-    """Validate a raw Session-scoped command, dispatch it, and return a response.
-
-    Validation lives here (not at the socket read) so a malformed or unknown
-    command becomes a graceful error response instead of crashing the daemon.
-    """
-    parsed = parse_command_model(raw, allowed_actions=_SESSION_ACTIONS)
+    """Validate a raw Session-scoped command, dispatch it, and return a response."""
+    parsed = decode_session_command(raw)
     if isinstance(parsed, ErrorResponse):
         return parsed
 
     return await execute_command(session, parsed)
 
 
-async def _execute_observed(session: Session, command: Command) -> Response:
+async def _execute_observed(session: Session, command: SessionCommand) -> Response:
     """Run an action with post-action settling and snapshot diffing/capture."""
     logger.info(
         "Executing observed command %s (%s) for session=%s browser=%s",
@@ -193,12 +116,12 @@ async def _execute_observed(session: Session, command: Command) -> Response:
 
 async def _apply_post_settle_updates(
     session: Session,
-    command: Command,
+    command: SessionCommand,
     response: OkResponse,
     settled: SettledTab,
 ) -> None:
-    if isinstance(command, OpenCommand) or (
-        isinstance(command, ClickCommand) and settled.url_changed
+    if isinstance(command, protocol.OpenCommand) or (
+        isinstance(command, protocol.ClickCommand) and settled.url_changed
     ):
         logger.debug(
             "Recording navigation history %s after %s (session=%s browser=%s)",
@@ -212,7 +135,10 @@ async def _apply_post_settle_updates(
     if response.data is None:
         response.data = ResponseData()
 
-    if isinstance(command, (OpenCommand, BackCommand, ForwardCommand)):
+    if isinstance(
+        command,
+        (protocol.OpenCommand, protocol.BackCommand, protocol.ForwardCommand),
+    ):
         response.data.url = settled.url
         response.data.title = await settled.tab.title()
 
@@ -226,74 +152,62 @@ async def _apply_post_settle_updates(
         response.data.snapshot_unchanged = True
 
 
-def _format_validation_error(e: ValidationError) -> str:
-    err = e.errors()[0]
-    loc = ".".join(str(p) for p in err["loc"]) or "command"
-    return f"Invalid command ({loc}): {err['msg']}"
-
-
-def _select_handler(session: Session, cmd: Command) -> Awaitable[Response] | None:
+def _select_handler(session: Session, cmd: SessionCommand) -> Awaitable[Response]:
     match cmd:
-        case OpenCommand():
+        case protocol.OpenCommand():
             return _cmd_open(session, cmd.id, cmd.params)
-        case BackCommand():
+        case protocol.BackCommand():
             return _cmd_back(session, cmd.id)
-        case ForwardCommand():
+        case protocol.ForwardCommand():
             return _cmd_forward(session, cmd.id)
-        case ReloadCommand():
+        case protocol.ReloadCommand():
             return _cmd_reload(session, cmd.id)
-        case UrlCommand():
+        case protocol.UrlCommand():
             return _cmd_url(session, cmd.id)
-        case TitleCommand():
+        case protocol.TitleCommand():
             return _cmd_title(session, cmd.id)
-        case CloseCommand():
+        case protocol.CloseCommand():
             return _cmd_close(session, cmd.id)
-        case SnapshotCommand():
+        case protocol.SnapshotCommand():
             return _cmd_snapshot(session, cmd.id, cmd.params)
-        case ClickCommand():
+        case protocol.ClickCommand():
             return _cmd_click(session, cmd.id, cmd.params)
-        case FillCommand():
+        case protocol.FillCommand():
             return _cmd_fill(session, cmd.id, cmd.params)
-        case TypeCommand():
+        case protocol.TypeCommand():
             return _cmd_type(session, cmd.id, cmd.params)
-        case SelectCommand():
+        case protocol.SelectCommand():
             return _cmd_select(session, cmd.id, cmd.params)
-        case CheckCommand():
+        case protocol.CheckCommand():
             return _cmd_check(session, cmd.id, cmd.params)
-        case HoverCommand():
+        case protocol.HoverCommand():
             return _cmd_hover(session, cmd.id, cmd.params)
-        case PressCommand():
+        case protocol.PressCommand():
             return _cmd_press(session, cmd.id, cmd.params)
-        case TextCommand():
+        case protocol.TextCommand():
             return _cmd_text(session, cmd.id, cmd.params)
-        case EvalCommand():
+        case protocol.EvalCommand():
             return _cmd_eval(session, cmd.id, cmd.params)
-        case ScreenshotCommand():
+        case protocol.ScreenshotCommand():
             return _cmd_screenshot(session, cmd.id, cmd.params)
-        case PdfCommand():
+        case protocol.PdfCommand():
             return _cmd_pdf(session, cmd.id, cmd.params)
-        case ScrollCommand():
+        case protocol.ScrollCommand():
             return _cmd_scroll(session, cmd.id, cmd.params)
-        case WaitCommand():
+        case protocol.WaitCommand():
             return _cmd_wait(session, cmd.id, cmd.params)
-        case TabsCommand():
+        case protocol.TabsCommand():
             return _cmd_tabs(session, cmd.id)
-        case SwitchCommand():
+        case protocol.SwitchCommand():
             return _cmd_switch(session, cmd.id, cmd.params)
-        case CloseTabCommand():
+        case protocol.CloseTabCommand():
             return _cmd_close_tab(session, cmd.id)
-        case CookiesCommand():
+        case protocol.CookiesCommand():
             return _cmd_cookies(session, cmd.id, cmd.params)
-        case _:
-            return None
 
 
-async def _dispatch(session: Session, command: Command) -> Response:
-    call = _select_handler(session, command)
-    if call is None:
-        return error_response(command.id, f"Unknown action: {command.action}")
-
-    return await call
+async def _dispatch(session: Session, command: SessionCommand) -> Response:
+    return await _select_handler(session, command)
 
 
 # ---------------------------------------------------------------------------
@@ -318,16 +232,12 @@ def _resolve_ref(session: Session, ref_str: str) -> Locator:
 
 
 async def _cmd_open(session: Session, cmd_id: str, params: OpenParams) -> Response:
-    url = params.url
-    if not url:
-        return error_response(cmd_id, "Missing 'url' parameter")
-
     try:
         page = await session.ensure_tab(config=params.launch_config())
     except LaunchConfigConflictError as e:
         return error_response(cmd_id, str(e))
 
-    _ = await page.goto(url, wait_until="domcontentloaded")
+    _ = await page.goto(params.url, wait_until="domcontentloaded")
     return ok_response(cmd_id)
 
 
@@ -388,8 +298,6 @@ async def _cmd_snapshot(
 
 
 async def _cmd_click(session: Session, cmd_id: str, params: RefParams) -> Response:
-    if not params.ref:
-        return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(session, params.ref)
     page = session.get_page()
 
@@ -415,8 +323,6 @@ async def _cmd_click(session: Session, cmd_id: str, params: RefParams) -> Respon
 
 
 async def _cmd_fill(session: Session, cmd_id: str, params: RefTextParams) -> Response:
-    if not params.ref:
-        return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(session, params.ref)
     if not params.humanize:
         await locator.fill(params.text)
@@ -428,8 +334,6 @@ async def _cmd_fill(session: Session, cmd_id: str, params: RefTextParams) -> Res
 
 
 async def _cmd_type(session: Session, cmd_id: str, params: RefTextParams) -> Response:
-    if not params.ref:
-        return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(session, params.ref)
     if not params.humanize:
         await locator.press_sequentially(params.text)
@@ -439,15 +343,11 @@ async def _cmd_type(session: Session, cmd_id: str, params: RefTextParams) -> Res
 
 
 async def _cmd_select(session: Session, cmd_id: str, params: SelectParams) -> Response:
-    if not params.ref:
-        return error_response(cmd_id, "Missing 'ref' parameter")
     _ = await _resolve_ref(session, params.ref).select_option(label=params.value)
     return ok_response(cmd_id)
 
 
 async def _cmd_check(session: Session, cmd_id: str, params: RefParams) -> Response:
-    if not params.ref:
-        return error_response(cmd_id, "Missing 'ref' parameter")
     locator = _resolve_ref(session, params.ref)
     if await locator.is_checked():
         await locator.uncheck(force=True)
@@ -457,15 +357,11 @@ async def _cmd_check(session: Session, cmd_id: str, params: RefParams) -> Respon
 
 
 async def _cmd_hover(session: Session, cmd_id: str, params: RefParams) -> Response:
-    if not params.ref:
-        return error_response(cmd_id, "Missing 'ref' parameter")
     await _resolve_ref(session, params.ref).hover(force=True)
     return ok_response(cmd_id)
 
 
 async def _cmd_press(session: Session, cmd_id: str, params: PressParams) -> Response:
-    if not params.key:
-        return error_response(cmd_id, "Missing 'key' parameter")
     await session.get_page().keyboard.press(params.key)
     return ok_response(cmd_id)
 
@@ -477,9 +373,6 @@ async def _cmd_press(session: Session, cmd_id: str, params: PressParams) -> Resp
 
 async def _cmd_text(session: Session, cmd_id: str, params: TextParams) -> Response:
     target = params.target
-    if not target:
-        return error_response(cmd_id, "Missing 'target' parameter")
-
     if target.startswith("@"):
         text = await _resolve_ref(session, target).text_content() or ""
     else:
@@ -489,8 +382,6 @@ async def _cmd_text(session: Session, cmd_id: str, params: TextParams) -> Respon
 
 
 async def _cmd_eval(session: Session, cmd_id: str, params: EvalParams) -> Response:
-    if not params.expression:
-        return error_response(cmd_id, "Missing 'expression' parameter")
     result = cast("JsonValue", await session.get_page().evaluate(params.expression))
     return ok_response(cmd_id, {"result": result})
 
@@ -509,9 +400,6 @@ async def _cmd_screenshot(
 
 
 async def _cmd_pdf(session: Session, cmd_id: str, params: PathParams) -> Response:
-    if not params.path:
-        return error_response(cmd_id, "Missing 'path' parameter")
-
     page = session.get_page()
     buf = await page.screenshot(full_page=True)
 
@@ -546,16 +434,13 @@ async def _cmd_wait(session: Session, cmd_id: str, params: WaitParams) -> Respon
 
     if params.ms is not None:
         await page.wait_for_timeout(params.ms)
-    elif params.ref:
+    elif params.ref is not None:
         _ = await _resolve_ref(session, params.ref).wait_for()
-    elif params.selector:
+    elif params.selector is not None:
         _ = await page.wait_for_selector(params.selector)
-    elif params.url:
-        await page.wait_for_url(params.url)
     else:
-        return error_response(
-            cmd_id, "wait requires ms, ref, selector, or url parameter"
-        )
+        assert params.url is not None
+        await page.wait_for_url(params.url)
 
     return ok_response(cmd_id)
 
@@ -596,16 +481,14 @@ async def _cmd_cookies(
         cookies = await ctx.cookies()
         return ok_response(cmd_id, {"cookies": cookies})
 
+    assert params.path is not None
+
     if op == "export":
-        if not params.path:
-            return error_response(cmd_id, "Missing 'path' parameter for export")
         cookies = await ctx.cookies()
         with open(params.path, "w") as f:
             json.dump(cookies, f, indent=2)
         return ok_response(cmd_id, {"path": params.path, "count": len(cookies)})
 
-    if not params.path:
-        return error_response(cmd_id, "Missing 'path' parameter for import")
     with open(params.path) as f:
         loaded = cast("JsonValue", json.load(f))
     if not isinstance(loaded, list):

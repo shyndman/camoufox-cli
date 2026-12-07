@@ -17,7 +17,18 @@ from typer.testing import CliRunner
 
 from camoufox_cli import operations as ops
 from camoufox_cli.cli import _format_tabs, app, print_response
-from camoufox_cli.models import (
+from camoufox_cli.operations import (
+    ResponseError,
+    ensure_daemon,
+    get_lock_path,
+    get_log_path,
+    get_pid_path,
+    get_socket_path,
+    list_sessions,
+    send_command,
+    spawn_daemon,
+)
+from camoufox_cli.protocol import (
     BackCommand,
     CheckCommand,
     ClickCommand,
@@ -25,12 +36,14 @@ from camoufox_cli.models import (
     CloseTabCommand,
     Command,
     CookiesCommand,
+    ErrorResponse,
     EvalCommand,
     FillCommand,
     ForwardCommand,
     HoverCommand,
     OkResponse,
     OpenCommand,
+    OpenParams,
     PressCommand,
     ReloadCommand,
     ResponseData,
@@ -47,19 +60,9 @@ from camoufox_cli.models import (
     TypeCommand,
     UrlCommand,
     WaitCommand,
-    command_adapter,
-    response_adapter,
-)
-from camoufox_cli.operations import (
-    ResponseError,
-    ensure_daemon,
-    get_lock_path,
-    get_log_path,
-    get_pid_path,
-    get_socket_path,
-    list_sessions,
-    send_command,
-    spawn_daemon,
+    decode_command,
+    decode_response,
+    encode_command,
 )
 from camoufox_cli.types import Flags, Tab
 
@@ -173,7 +176,7 @@ class TestCli:
         monkeypatch.setattr(ops, "ensure_daemon", fail_ensure)
         result = runner.invoke(app, ["--runtime-dir", str(tmp_path), "--json", "close"])
         assert result.exit_code == 0
-        payload = response_adapter.validate_json(result.output)
+        payload = decode_response(result.output)
         assert isinstance(payload, OkResponse)
         assert payload.data is not None
         assert payload.data.closed is True
@@ -184,12 +187,11 @@ class TestCli:
         assert "command" not in cap
 
     def test_close_wire_rejects_all_param(self):
-        from pydantic import ValidationError
-
-        with pytest.raises(ValidationError):
-            _ = command_adapter.validate_python(
-                {"id": "r1", "action": "close", "params": {"all": True}}
-            )
+        result = decode_command(
+            '{"id": "r1", "action": "close", "params": {"all": true}}'
+        )
+        assert isinstance(result, ErrorResponse)
+        assert "all" in result.error
 
     # --- Snapshot ---
     def test_snapshot_basic(self, cap: dict[str, object]):
@@ -496,7 +498,7 @@ class TestCli:
 
         wire = cast(
             "dict[str, JsonValue]",
-            json.loads(command_adapter.dump_json(cmd, exclude_none=True)),
+            json.loads(encode_command(cmd)),
         )
         assert wire["params"] == {"url": "https://x", "timeout": 1800.0}
 
@@ -525,7 +527,7 @@ class TestCli:
         assert isinstance(cmd, OpenCommand)
         wire = cast(
             "dict[str, JsonValue]",
-            json.loads(command_adapter.dump_json(cmd, exclude_none=True)),
+            json.loads(encode_command(cmd)),
         )
         assert wire["params"] == {
             "url": "https://x",
@@ -1033,6 +1035,53 @@ class TestPrintResponseSnapshot:
         ]
 
 
+class TestPrintResponseTypedFields:
+    def test_prints_text_including_empty(self, capsys: pytest.CaptureFixture[str]):
+        print_response(OkResponse(id="r1", data=ResponseData(text="hello")), False)
+        assert capsys.readouterr().out == "hello\n"
+
+        print_response(OkResponse(id="r1", data=ResponseData(text="")), False)
+        assert capsys.readouterr().out == "\n"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, "null\n"),
+            (0, "0\n"),
+            (False, "false\n"),
+            ({"a": 1}, '{"a": 1}\n'),
+            ("plain", "plain\n"),
+        ],
+    )
+    def test_prints_eval_results(
+        self,
+        capsys: pytest.CaptureFixture[str],
+        value: JsonValue,
+        expected: str,
+    ):
+        print_response(OkResponse(id="r1", data=ResponseData(result=value)), False)
+        assert capsys.readouterr().out == expected
+
+    def test_closed_is_silent(self, capsys: pytest.CaptureFixture[str]):
+        print_response(OkResponse(id="r1", data=ResponseData(closed=True)), False)
+        assert capsys.readouterr().out == ""
+
+    def test_title_only_and_json_fallback(self, capsys: pytest.CaptureFixture[str]):
+        print_response(
+            OkResponse(id="r1", data=ResponseData(title="Only Title")), False
+        )
+        assert capsys.readouterr().out == "Only Title\n"
+
+        print_response(
+            OkResponse(id="r1", data=ResponseData(path="/tmp/out.png", count=2)),
+            False,
+        )
+        assert json.loads(capsys.readouterr().out) == {
+            "path": "/tmp/out.png",
+            "count": 2,
+        }
+
+
 class TestSendCommandRetrySafety:
     """Regression for issue #3: a reply failure after the command is delivered
     must surface as ResponseError so the caller never re-runs the action."""
@@ -1123,8 +1172,6 @@ class TestSendCommandRetrySafety:
         t = threading.Thread(target=run, daemon=True)
         t.start()
         time.sleep(0.05)
-
-        from camoufox_cli.models import OpenParams
 
         resp = send_command(
             sock_path,

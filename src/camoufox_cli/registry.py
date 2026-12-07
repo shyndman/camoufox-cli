@@ -19,11 +19,10 @@ from enum import Enum
 
 from .browser import BrowserRuntime
 from .commands import execute_command
-from .models import (
+from .protocol import (
     CloseCommand,
     Command,
     ErrorResponse,
-    InstallCommand,
     OkResponse,
     OpenCommand,
     Response,
@@ -32,8 +31,9 @@ from .models import (
     SessionCommandBase,
     SessionInfo,
     SessionsCommand,
+    error_response,
+    ok_response,
 )
-from .protocol import error_response, ok_response
 from .session import Session
 
 logger = logging.getLogger(__name__)
@@ -203,8 +203,6 @@ class SessionRegistry:
 
         if isinstance(cmd, SessionsCommand):
             return ok_response(cmd.id, ResponseData(sessions=self.active_sessions()))
-        if isinstance(cmd, InstallCommand):
-            return error_response(cmd.id, f"Unknown action: {cmd.action}")
         if isinstance(cmd, OpenCommand):
             return await self._handle_open(cmd)
         if isinstance(cmd, CloseCommand):

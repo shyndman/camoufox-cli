@@ -3,7 +3,7 @@ from typing import cast
 import pytest
 
 from camoufox_cli import commands
-from camoufox_cli.models import RefTextParams
+from camoufox_cli.protocol import RefTextParams
 from camoufox_cli.session import Session
 
 

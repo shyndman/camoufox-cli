@@ -13,7 +13,7 @@ import typer
 from pydantic import ValidationError
 
 from . import operations as ops
-from .models import (
+from .protocol import (
     BackCommand,
     CheckCommand,
     ClickCommand,
@@ -717,9 +717,8 @@ def print_response(response: Response, json_mode: bool) -> None:
 
     resp_data = response.data
     tabs = resp_data.tabs
-
-    data = resp_data.model_dump(exclude_none=True)
-    if not data:
+    has_result = "result" in resp_data.model_fields_set
+    if not has_result and resp_data.model_dump_json(exclude_none=True) == "{}":
         return
 
     has_snapshot = (
@@ -733,14 +732,12 @@ def print_response(response: Response, json_mode: bool) -> None:
             print(resp_data.title)
         print(resp_data.url)
 
-    # `data` is model_dump() of an extra="allow" ResponseData, so its values are
-    # Any by design (free-form/extra keys); the reportAny here is expected.
     if has_snapshot:
         _print_snapshot(resp_data)
-    elif "text" in data:
-        print(data["text"])  # pyright: ignore[reportAny]
-    elif "result" in data:
-        v = data["result"]  # pyright: ignore[reportAny]
+    elif resp_data.text is not None:
+        print(resp_data.text)
+    elif has_result:
+        v = resp_data.result
         print(
             "null"
             if v is None
@@ -748,12 +745,12 @@ def print_response(response: Response, json_mode: bool) -> None:
             if not isinstance(v, str)
             else v
         )
-    elif data.get("closed"):
+    elif resp_data.closed:
         pass  # silent
     elif resp_data.title is not None:
         print(resp_data.title)
     elif resp_data.url is None and tabs is None:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(resp_data.model_dump_json(indent=2, exclude_none=True))
 
     if tabs is not None:
         print(_format_tabs(tabs))

@@ -14,14 +14,14 @@ import subprocess
 import sys
 import time
 
-from .models import (
+from .protocol import (
     Command,
     ErrorResponse,
     Response,
     SessionInfo,
     SessionsCommand,
-    command_adapter,
-    response_adapter,
+    decode_response,
+    encode_command,
 )
 from .types import DEFAULT_RUNTIME_DIR, resolve_runtime_paths
 
@@ -66,7 +66,7 @@ def send_command(sock_path: str, command: Command) -> Response:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         s.connect(sock_path)
-        s.sendall(command_adapter.dump_json(command, exclude_none=True) + b"\n")
+        s.sendall(encode_command(command))
         s.shutdown(socket.SHUT_WR)
         # Past this point the command is on the wire; any failure reading the
         # reply is a ResponseError, never a retryable connect-phase error.
@@ -77,7 +77,7 @@ def send_command(sock_path: str, command: Command) -> Response:
                 if not chunk:
                     break
                 data += chunk
-            return response_adapter.validate_json(data)
+            return decode_response(data)
         except Exception as e:
             raise ResponseError(e) from e
     finally:

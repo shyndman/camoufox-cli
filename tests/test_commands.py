@@ -17,8 +17,8 @@ from camoufox_cli.launch_config import (
     FLAG_LOCALE,
     BrowserLaunchConfig,
 )
-from camoufox_cli.models import ErrorResponse, OkResponse
 from camoufox_cli.observation import SettleConfig
+from camoufox_cli.protocol import ErrorResponse, OkResponse
 from camoufox_cli.session import Session
 
 FIXTURE_URL = "file://" + os.path.join(os.path.dirname(__file__), "fixture.html")

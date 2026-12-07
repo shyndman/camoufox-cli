@@ -15,13 +15,17 @@ import os
 import signal
 from collections.abc import Generator
 
-from .commands import parse_command_model
 from .foundation.runtime_guard import (
     DaemonAlreadyRunningError,
     DaemonRuntimeGuard,
 )
-from .models import ErrorResponse, Response
-from .protocol import error_response, parse_command, serialize_response
+from .protocol import (
+    ErrorResponse,
+    Response,
+    decode_command,
+    encode_response,
+    error_response,
+)
 from .registry import SessionRegistry
 from .types import (
     DEFAULT_IDLE_TIMEOUT,
@@ -117,7 +121,7 @@ class DaemonServer:
             if response is None:
                 return
 
-            writer.write(serialize_response(response))
+            writer.write(encode_response(response))
             await writer.drain()
 
             if isinstance(response, ErrorResponse):
@@ -150,13 +154,8 @@ class DaemonServer:
         return await self._process_line(line)
 
     async def _process_line(self, line: str) -> Response:
-        """Parse raw JSON text, validate the command model, and dispatch to registry."""
-        try:
-            raw = parse_command(line)
-        except ValueError as e:
-            return error_response("?", f"Invalid JSON: {e}")
-
-        parsed = parse_command_model(raw)
+        """Decode and validate one JSON-line command and dispatch to registry."""
+        parsed = decode_command(line)
         if isinstance(parsed, ErrorResponse):
             return parsed
 
