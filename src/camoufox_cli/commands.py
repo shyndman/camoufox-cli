@@ -19,7 +19,6 @@ from .launch_config import LaunchConfigConflictError
 from .observation import SettledTab
 from .protocol import (
     CookiesParams,
-    ErrorResponse,
     EvalParams,
     OkResponse,
     OpenParams,
@@ -38,7 +37,6 @@ from .protocol import (
     SwitchParams,
     TextParams,
     WaitParams,
-    decode_session_command,
     error_response,
     ok_response,
 )
@@ -82,15 +80,6 @@ async def execute_command(session: Session, command: SessionCommand) -> Response
             session.browser_id,
         )
         return error_response(command.id, str(e))
-
-
-async def execute(session: Session, raw: dict[str, object]) -> Response:
-    """Validate a raw Session-scoped command, dispatch it, and return a response."""
-    parsed = decode_session_command(raw)
-    if isinstance(parsed, ErrorResponse):
-        return parsed
-
-    return await execute_command(session, parsed)
 
 
 async def _execute_observed(session: Session, command: SessionCommand) -> Response:
@@ -152,62 +141,58 @@ async def _apply_post_settle_updates(
         response.data.snapshot_unchanged = True
 
 
-def _select_handler(session: Session, cmd: SessionCommand) -> Awaitable[Response]:
-    match cmd:
+def _dispatch(session: Session, command: SessionCommand) -> Awaitable[Response]:
+    match command:
         case protocol.OpenCommand():
-            return _cmd_open(session, cmd.id, cmd.params)
+            return _cmd_open(session, command.id, command.params)
         case protocol.BackCommand():
-            return _cmd_back(session, cmd.id)
+            return _cmd_back(session, command.id)
         case protocol.ForwardCommand():
-            return _cmd_forward(session, cmd.id)
+            return _cmd_forward(session, command.id)
         case protocol.ReloadCommand():
-            return _cmd_reload(session, cmd.id)
+            return _cmd_reload(session, command.id)
         case protocol.UrlCommand():
-            return _cmd_url(session, cmd.id)
+            return _cmd_url(session, command.id)
         case protocol.TitleCommand():
-            return _cmd_title(session, cmd.id)
+            return _cmd_title(session, command.id)
         case protocol.CloseCommand():
-            return _cmd_close(session, cmd.id)
+            return _cmd_close(session, command.id)
         case protocol.SnapshotCommand():
-            return _cmd_snapshot(session, cmd.id, cmd.params)
+            return _cmd_snapshot(session, command.id, command.params)
         case protocol.ClickCommand():
-            return _cmd_click(session, cmd.id, cmd.params)
+            return _cmd_click(session, command.id, command.params)
         case protocol.FillCommand():
-            return _cmd_fill(session, cmd.id, cmd.params)
+            return _cmd_fill(session, command.id, command.params)
         case protocol.TypeCommand():
-            return _cmd_type(session, cmd.id, cmd.params)
+            return _cmd_type(session, command.id, command.params)
         case protocol.SelectCommand():
-            return _cmd_select(session, cmd.id, cmd.params)
+            return _cmd_select(session, command.id, command.params)
         case protocol.CheckCommand():
-            return _cmd_check(session, cmd.id, cmd.params)
+            return _cmd_check(session, command.id, command.params)
         case protocol.HoverCommand():
-            return _cmd_hover(session, cmd.id, cmd.params)
+            return _cmd_hover(session, command.id, command.params)
         case protocol.PressCommand():
-            return _cmd_press(session, cmd.id, cmd.params)
+            return _cmd_press(session, command.id, command.params)
         case protocol.TextCommand():
-            return _cmd_text(session, cmd.id, cmd.params)
+            return _cmd_text(session, command.id, command.params)
         case protocol.EvalCommand():
-            return _cmd_eval(session, cmd.id, cmd.params)
+            return _cmd_eval(session, command.id, command.params)
         case protocol.ScreenshotCommand():
-            return _cmd_screenshot(session, cmd.id, cmd.params)
+            return _cmd_screenshot(session, command.id, command.params)
         case protocol.PdfCommand():
-            return _cmd_pdf(session, cmd.id, cmd.params)
+            return _cmd_pdf(session, command.id, command.params)
         case protocol.ScrollCommand():
-            return _cmd_scroll(session, cmd.id, cmd.params)
+            return _cmd_scroll(session, command.id, command.params)
         case protocol.WaitCommand():
-            return _cmd_wait(session, cmd.id, cmd.params)
+            return _cmd_wait(session, command.id, command.params)
         case protocol.TabsCommand():
-            return _cmd_tabs(session, cmd.id)
+            return _cmd_tabs(session, command.id)
         case protocol.SwitchCommand():
-            return _cmd_switch(session, cmd.id, cmd.params)
+            return _cmd_switch(session, command.id, command.params)
         case protocol.CloseTabCommand():
-            return _cmd_close_tab(session, cmd.id)
+            return _cmd_close_tab(session, command.id)
         case protocol.CookiesCommand():
-            return _cmd_cookies(session, cmd.id, cmd.params)
-
-
-async def _dispatch(session: Session, command: SessionCommand) -> Response:
-    return await _select_handler(session, command)
+            return _cmd_cookies(session, command.id, command.params)
 
 
 # ---------------------------------------------------------------------------

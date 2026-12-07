@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -63,6 +64,7 @@ from camoufox_cli.protocol import (
     decode_command,
     decode_response,
     encode_command,
+    encode_response,
 )
 from camoufox_cli.types import Flags, Tab
 
@@ -449,6 +451,36 @@ class TestCli:
     def test_timeout_below_minimum(self, cap: dict[str, object]):
         result = runner.invoke(app, ["--timeout", "0", "open", "https://x"])
         assert result.exit_code != 0
+        assert "command" not in cap
+
+    @pytest.mark.parametrize(
+        ("argv", "expected_field"),
+        [
+            (["open", ""], "url"),
+            (["click", ""], "ref"),
+            (["wait", "--url", ""], "url"),
+            (["wait", ""], "selector"),
+            (["cookies", "export", ""], "path"),
+            (["cookies", "import", ""], "path"),
+        ],
+    )
+    def test_empty_required_args_exit_cleanly_without_traceback(
+        self,
+        cap: dict[str, object],
+        caplog: pytest.LogCaptureFixture,
+        argv: list[str],
+        expected_field: str,
+    ):
+        with caplog.at_level(logging.WARNING, logger="camoufox_cli.cli"):
+            result = runner.invoke(app, argv)
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert result.output.startswith("Error: ")
+        assert expected_field in result.output
+        assert "ValidationError" not in result.output
+        assert "Traceback" not in result.output
+        assert "Rejected invalid CLI arguments" in caplog.text
         assert "command" not in cap
 
     # --- Flag resolution ---
@@ -1061,6 +1093,26 @@ class TestPrintResponseTypedFields:
     ):
         print_response(OkResponse(id="r1", data=ResponseData(result=value)), False)
         assert capsys.readouterr().out == expected
+
+    def test_prints_null_eval_result_after_wire_round_trip(
+        self, capsys: pytest.CaptureFixture[str]
+    ):
+        wire = encode_response(OkResponse(id="r1", data=ResponseData(result=None)))
+        decoded = decode_response(wire)
+
+        print_response(decoded, json_mode=False)
+        assert capsys.readouterr().out == "null\n"
+
+        print_response(decoded, json_mode=True)
+        assert json.loads(capsys.readouterr().out) == {
+            "id": "r1",
+            "success": True,
+            "data": {"result": None},
+        }
+
+        bare_wire = encode_response(OkResponse(id="r2"))
+        print_response(decode_response(bare_wire), json_mode=True)
+        assert json.loads(capsys.readouterr().out) == {"id": "r2", "success": True}
 
     def test_closed_is_silent(self, capsys: pytest.CaptureFixture[str]):
         print_response(OkResponse(id="r1", data=ResponseData(closed=True)), False)

@@ -11,9 +11,17 @@ In-process-only shapes (``Tab``, ``Flags``, ``ProxySettings``) live in
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, ClassVar, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from ..launch_config import BrowserLaunchConfig
 from ..types import DEFAULT_IDLE_TIMEOUT, DEFAULT_SESSION, Tab
@@ -389,6 +397,16 @@ class ResponseData(BaseModel):
     tabs: list[Tab] | None = None
     sessions: list[SessionInfo] | None = None
     cookies: list[dict[str, JsonValue]] | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_explicit_null_result(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, object]:
+        """Keep ``"result": null`` when ``eval`` explicitly returned ``None``."""
+        serialized = cast("dict[str, object]", handler(self))
+        if "result" in self.model_fields_set and self.result is None:
+            serialized["result"] = None
+        return serialized
 
 
 class OkResponse(BaseModel):

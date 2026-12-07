@@ -1,14 +1,13 @@
 """JSON-line framing and validated wire-protocol codec.
 
 Provides single-step command decoding from a JSON line to a typed ``Command``
-(or graceful ``ErrorResponse``), Session-scoped command decoding, and
-command/response encoding and decoding shared by both CLI and daemon.
+(or graceful ``ErrorResponse``), and command/response encoding and decoding
+shared by both CLI and daemon.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
@@ -18,7 +17,6 @@ from ._models import (
     OkResponse,
     Response,
     ResponseData,
-    SessionCommand,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,7 +27,6 @@ _command_line_adapter: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(
     dict[str, JsonValue]
 )
 _command_adapter: TypeAdapter[Command] = TypeAdapter(Command)
-_session_command_adapter: TypeAdapter[SessionCommand] = TypeAdapter(SessionCommand)
 _response_adapter: TypeAdapter[Response] = TypeAdapter(Response)
 
 
@@ -40,13 +37,18 @@ def _format_validation_error(exc: ValidationError) -> str:
     return f"Invalid command ({loc}): {msg}"
 
 
-def _decode_mapping[T](
-    raw: Mapping[str, object], adapter: TypeAdapter[T]
-) -> T | ErrorResponse:
+def decode_command(line: str) -> Command | ErrorResponse:
+    """Decode and validate a JSON-line wire frame into a ``Command`` or error."""
+    try:
+        raw = _command_line_adapter.validate_json(line.strip())
+    except ValidationError as exc:
+        logger.warning("Rejected malformed JSON command frame: %s", exc)
+        return error_response("?", f"Invalid JSON: {exc}")
+
     cmd_id = str(raw.get("id", "?"))
 
     try:
-        return adapter.validate_python(raw)
+        return _command_adapter.validate_python(raw)
     except ValidationError as exc:
         err = exc.errors()[0]
         if err["type"] in _UNKNOWN_ACTION_ERRORS:
@@ -57,22 +59,6 @@ def _decode_mapping[T](
         message = _format_validation_error(exc)
         logger.warning("Rejected invalid command (id=%s): %s", cmd_id, message)
         return error_response(cmd_id, message)
-
-
-def decode_command(line: str) -> Command | ErrorResponse:
-    """Decode and validate a JSON-line wire frame into a ``Command`` or error."""
-    try:
-        raw = _command_line_adapter.validate_json(line.strip())
-    except ValidationError as exc:
-        logger.warning("Rejected malformed JSON command frame: %s", exc)
-        return error_response("?", f"Invalid JSON: {exc}")
-
-    return _decode_mapping(raw, _command_adapter)
-
-
-def decode_session_command(raw: Mapping[str, object]) -> SessionCommand | ErrorResponse:
-    """Validate a raw command dict into a Session-scoped ``SessionCommand``."""
-    return _decode_mapping(raw, _session_command_adapter)
 
 
 def encode_command(command: Command) -> bytes:

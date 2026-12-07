@@ -21,7 +21,6 @@ from camoufox_cli.protocol import (
     WaitCommand,
     decode_command,
     decode_response,
-    decode_session_command,
     encode_command,
     encode_response,
     error_response,
@@ -115,27 +114,10 @@ class TestDecodeCommand:
         assert "all" in result.error
         assert "r4" in caplog.text
 
-
-class TestDecodeSessionCommand:
-    def test_valid_session_command(self):
-        result = decode_session_command(
-            {"id": "r1", "action": "open", "params": {"url": "https://example.com"}}
-        )
-        assert isinstance(result, OpenCommand)
-        assert result.params.url == "https://example.com"
-
-    def test_rejects_daemon_only_sessions_action(self):
-        result = decode_session_command(
-            {"id": "r1", "action": "sessions", "params": {}}
-        )
+    def test_missing_required_param_returns_error(self):
+        result = decode_command('{"id": "r5", "action": "open", "params": {}}')
         assert isinstance(result, ErrorResponse)
-        assert result.id == "r1"
-        assert result.error == "Unknown action: sessions"
-
-    def test_rejects_invalid_params(self):
-        result = decode_session_command({"id": "r1", "action": "open", "params": {}})
-        assert isinstance(result, ErrorResponse)
-        assert result.id == "r1"
+        assert result.id == "r5"
         assert result.error.startswith("Invalid command (")
         assert "url" in result.error
 
@@ -176,6 +158,21 @@ class TestEncodeDecodeResponse:
 
         err = error_response("r2", "boom")
         assert decode_response(encode_response(err)) == err
+
+    def test_preserves_explicit_null_result_while_omitting_other_none_fields(self):
+        resp = OkResponse(id="r1", data=ResponseData(result=None))
+        wire = encode_response(resp)
+        assert wire == b'{"id":"r1","success":true,"data":{"result":null}}\n'
+
+        decoded = decode_response(wire)
+        assert isinstance(decoded, OkResponse)
+        assert decoded.data is not None
+        assert "result" in decoded.data.model_fields_set
+        assert decoded.data.result is None
+
+        url_wire = encode_response(ok_response("r2", {"url": "https://example.com"}))
+        assert b"null" not in url_wire
+        assert b"result" not in url_wire
 
     def test_decode_invalid_response_raises_and_logs(
         self, caplog: pytest.LogCaptureFixture

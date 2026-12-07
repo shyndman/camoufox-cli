@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import importlib.metadata
 import json
 import logging
 import sys
 import time
+from collections.abc import Callable
 from typing import Annotated, NoReturn, cast
 
 import typer
@@ -88,12 +90,45 @@ def _version_callback(value: bool) -> None:
     raise typer.Exit()
 
 
-def _format_flag_error(exc: ValidationError | ValueError) -> str:
-    """Extract a clean single-line CLI error message from flag validation."""
-    if isinstance(exc, ValidationError):
-        raw_msg = exc.errors()[0]["msg"]
-        return raw_msg.removeprefix("Value error, ")
-    return str(exc)
+def _format_validation_error(exc: ValidationError) -> str:
+    """Extract a clean single-line CLI error message from a ValidationError."""
+    err = exc.errors()[0]
+    msg = err["msg"].removeprefix("Value error, ")
+    loc = ".".join(str(part) for part in err["loc"])
+    return f"{loc}: {msg}" if loc else msg
+
+
+def _fail_validation(exc: ValidationError | ValueError) -> NoReturn:
+    """Log a warning, print ``Error: ...`` to stderr, and exit with code 1."""
+    message = (
+        _format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+    )
+    logger.warning("Rejected invalid CLI arguments: %s", message)
+    print(f"Error: {message}", file=sys.stderr)
+    raise typer.Exit(1) from exc
+
+
+class _CommandRegistrar:
+    """Register a Typer subcommand with clean Pydantic ``ValidationError`` handling."""
+
+    def __init__(self, target: typer.Typer, *, name: str | None = None) -> None:
+        self._target: typer.Typer = target
+        self._name: str | None = name
+
+    def __call__[**P](self, fn: Callable[P, None]) -> Callable[P, None]:
+        @functools.wraps(fn)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> None:
+            try:
+                fn(*args, **kwargs)
+            except ValidationError as exc:
+                _fail_validation(exc)
+
+        return self._target.command(name=self._name)(wrapper)
+
+
+def _command(target: typer.Typer, *, name: str | None = None) -> _CommandRegistrar:
+    """Decorator registering a subcommand on ``target`` with validation handling."""
+    return _CommandRegistrar(target, name=name)
 
 
 @app.callback()
@@ -208,8 +243,7 @@ def global_options(
             resolve_profile_path=ops.get_profile_path,
         )
     except (ValidationError, ValueError) as e:
-        print(f"Error: {_format_flag_error(e)}", file=sys.stderr)
-        raise typer.Exit(1) from e
+        _fail_validation(e)
 
 
 def _abort_on_response_error(e: ops.ResponseError) -> NoReturn:
@@ -256,7 +290,7 @@ def _run(ctx: typer.Context, command: SessionCommand) -> None:
 # ---------------------------------------------------------------------------
 
 
-@app.command(name="open")
+@_command(app, name="open")
 def open_(
     ctx: typer.Context,
     url: Annotated[str, typer.Argument(help="URL to navigate to.")],
@@ -281,31 +315,31 @@ def open_(
     )
 
 
-@app.command()
+@_command(app)
 def back(ctx: typer.Context) -> None:
     """Go back in history."""
     _run(ctx, BackCommand(id="r1"))
 
 
-@app.command()
+@_command(app)
 def forward(ctx: typer.Context) -> None:
     """Go forward in history."""
     _run(ctx, ForwardCommand(id="r1"))
 
 
-@app.command()
+@_command(app)
 def reload(ctx: typer.Context) -> None:
     """Reload the current page."""
     _run(ctx, ReloadCommand(id="r1"))
 
 
-@app.command()
+@_command(app)
 def url(ctx: typer.Context) -> None:
     """Print the current page URL."""
     _run(ctx, UrlCommand(id="r1"))
 
 
-@app.command()
+@_command(app)
 def title(ctx: typer.Context) -> None:
     """Print the current page title."""
     _run(ctx, TitleCommand(id="r1"))
@@ -316,7 +350,7 @@ def title(ctx: typer.Context) -> None:
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@_command(app)
 def snapshot(
     ctx: typer.Context,
     interactive: Annotated[
@@ -345,7 +379,7 @@ def snapshot(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@_command(app)
 def click(
     ctx: typer.Context,
     ref: Annotated[str, typer.Argument(help="Element @ref from snapshot.")],
@@ -354,7 +388,7 @@ def click(
     _run(ctx, ClickCommand(id="r1", params=RefParams(ref=ref)))
 
 
-@app.command()
+@_command(app)
 def check(
     ctx: typer.Context,
     ref: Annotated[str, typer.Argument(help="Element @ref from snapshot.")],
@@ -363,7 +397,7 @@ def check(
     _run(ctx, CheckCommand(id="r1", params=RefParams(ref=ref)))
 
 
-@app.command()
+@_command(app)
 def hover(
     ctx: typer.Context,
     ref: Annotated[str, typer.Argument(help="Element @ref from snapshot.")],
@@ -372,7 +406,7 @@ def hover(
     _run(ctx, HoverCommand(id="r1", params=RefParams(ref=ref)))
 
 
-@app.command()
+@_command(app)
 def fill(
     ctx: typer.Context,
     ref: Annotated[str, typer.Argument(help="Element @ref from snapshot.")],
@@ -402,7 +436,7 @@ def fill(
     )
 
 
-@app.command(name="type")
+@_command(app, name="type")
 def type_(
     ctx: typer.Context,
     ref: Annotated[str, typer.Argument(help="Element @ref from snapshot.")],
@@ -432,7 +466,7 @@ def type_(
     )
 
 
-@app.command()
+@_command(app)
 def select(
     ctx: typer.Context,
     ref: Annotated[str, typer.Argument(help="Element @ref from snapshot.")],
@@ -442,7 +476,7 @@ def select(
     _run(ctx, SelectCommand(id="r1", params=SelectParams(ref=ref, value=value)))
 
 
-@app.command()
+@_command(app)
 def press(
     ctx: typer.Context,
     key: Annotated[str, typer.Argument(help="Key or combo, e.g. Enter or Control+a.")],
@@ -456,7 +490,7 @@ def press(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@_command(app)
 def text(
     ctx: typer.Context,
     target: Annotated[str, typer.Argument(help="Snapshot @ref or CSS selector.")],
@@ -465,7 +499,7 @@ def text(
     _run(ctx, TextCommand(id="r1", params=TextParams(target=target)))
 
 
-@app.command(name="eval")
+@_command(app, name="eval")
 def eval_(
     ctx: typer.Context,
     expression: Annotated[
@@ -476,7 +510,7 @@ def eval_(
     _run(ctx, EvalCommand(id="r1", params=EvalParams(expression=expression)))
 
 
-@app.command()
+@_command(app)
 def screenshot(
     ctx: typer.Context,
     path: Annotated[
@@ -494,7 +528,7 @@ def screenshot(
     )
 
 
-@app.command()
+@_command(app)
 def pdf(
     ctx: typer.Context,
     path: Annotated[str, typer.Argument(help="Output PDF file path.")],
@@ -508,7 +542,7 @@ def pdf(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@_command(app)
 def scroll(
     ctx: typer.Context,
     direction: Annotated[
@@ -525,7 +559,7 @@ def scroll(
     )
 
 
-@app.command()
+@_command(app)
 def wait(
     ctx: typer.Context,
     target: Annotated[
@@ -546,7 +580,7 @@ def wait(
         )
     elif target.startswith("@"):
         params = WaitParams(ref=target)
-    elif target[0].isdigit():
+    elif target and target[0].isdigit():
         try:
             ms = int(target)
         except ValueError:
@@ -566,13 +600,13 @@ def wait(
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@_command(app)
 def tabs(ctx: typer.Context) -> None:
     """List open tabs."""
     _run(ctx, TabsCommand(id="r1"))
 
 
-@app.command()
+@_command(app)
 def switch(
     ctx: typer.Context,
     index: Annotated[int, typer.Argument(help="Zero-based tab index from `tabs`.")],
@@ -581,7 +615,7 @@ def switch(
     _run(ctx, SwitchCommand(id="r1", params=SwitchParams(index=index)))
 
 
-@app.command(name="close-tab")
+@_command(app, name="close-tab")
 def close_tab(ctx: typer.Context) -> None:
     """Close the current tab."""
     _run(ctx, CloseTabCommand(id="r1"))
@@ -592,7 +626,7 @@ def close_tab(ctx: typer.Context) -> None:
 # ---------------------------------------------------------------------------
 
 
-@app.command()
+@_command(app)
 def install(
     with_deps: Annotated[
         bool,
@@ -603,7 +637,7 @@ def install(
     ops.install_browser(with_deps)
 
 
-@app.command()
+@_command(app)
 def sessions(
     ctx: typer.Context,
     persistent: Annotated[
@@ -649,7 +683,7 @@ def _print_persistent_profiles(json_mode: bool) -> None:
             print(f"  {s}")
 
 
-@app.command()
+@_command(app)
 def close(ctx: typer.Context) -> None:
     """Close the current Session (and its Browser if no Sessions remain)."""
     f = cast(Flags, ctx.obj)
@@ -674,13 +708,13 @@ cookies_app = typer.Typer(help="Manage browser cookies.")
 app.add_typer(cookies_app, name="cookies")
 
 
-@cookies_app.command(name="list")
+@_command(cookies_app, name="list")
 def cookies_list(ctx: typer.Context) -> None:
     """Dump cookies as JSON."""
     _run(ctx, CookiesCommand(id="r1", params=CookiesParams(op="list")))
 
 
-@cookies_app.command()
+@_command(cookies_app)
 def export(
     ctx: typer.Context,
     path: Annotated[str, typer.Argument(help="Destination JSON file (overwritten).")],
@@ -689,7 +723,7 @@ def export(
     _run(ctx, CookiesCommand(id="r1", params=CookiesParams(op="export", path=path)))
 
 
-@cookies_app.command(name="import")
+@_command(cookies_app, name="import")
 def import_(
     ctx: typer.Context,
     path: Annotated[str, typer.Argument(help="Source JSON file with a cookie array.")],

@@ -3,7 +3,6 @@
 from ._codec import (
     decode_command,
     decode_response,
-    decode_session_command,
     encode_command,
     encode_response,
     error_response,
@@ -115,7 +114,6 @@ __all__ = [
     "WaitParams",
     "decode_command",
     "decode_response",
-    "decode_session_command",
     "encode_command",
     "encode_response",
     "error_response",
